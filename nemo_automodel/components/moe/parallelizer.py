@@ -64,7 +64,6 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
-    from nemo_automodel.components.moe.config import MoEConfig
 
 logger = logging.getLogger(__name__)
 _CP_STREAM = None
@@ -239,7 +238,7 @@ def _with_model_checkpoint_context(
     return hook(context_fn)
 
 
-def _get_model_moe_config(model: nn.Module) -> "MoEConfig":
+def _get_model_moe_config(model: nn.Module):
     """Return the model-level MoE config exposed by custom MoE architectures."""
     candidates = []
     inner = getattr(model, "model", None)
@@ -330,15 +329,7 @@ class ExpertParallel(ParallelStyle):
     """
     ExpertParallel class is used to shard the MoE parameters on the EP mesh.
     Dim `0` of each parameter is sharded since that is the expert dimension.
-
-    Args:
-        max_num_local_experts: Largest per-rank expert count over the MoE layers of this process (see
-            :func:`max_local_experts_per_rank`), handed to the token dispatcher; ``None`` for this layer's own.
     """
-
-    def __init__(self, max_num_local_experts: int | None = None) -> None:
-        super().__init__()
-        self.max_num_local_experts = max_num_local_experts
 
     def _partition_fn(self, name, module, device_mesh):
         # shard on the expert dimension
@@ -354,9 +345,7 @@ class ExpertParallel(ParallelStyle):
             )
             module.register_parameter(name, dist_param)
 
-        if isinstance(module, GroupedExpertsDeepEP):
-            module.init_token_dispatcher(ep_mesh=device_mesh, max_num_local_experts=self.max_num_local_experts)
-        elif isinstance(module, GroupedExpertsMoK):
+        if isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsMoK)):
             module.init_token_dispatcher(ep_mesh=device_mesh)
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
@@ -390,24 +379,7 @@ def _iter_moe_blocks(model_wrapper: nn.Module, backbone: nn.Module):
 
 
 def max_local_experts_per_rank(moe_modules: Iterable[MoE], ep_size: int) -> int:
-    """Return the largest per-rank routed-expert count over the MoE layers this process runs.
-
-    HybridEP keeps one process-global buffer for all layers; layers whose expert counts differ must
-    share a buffer allocated for the largest count.
-
-    The count is read where each layer's ``init_token_dispatcher`` reads its own
-    (``experts.config.n_routed_experts // ep_size``), so the maximum cannot disagree with what a layer
-    requests. Only ``GroupedExpertsDeepEP`` and ``GroupedExpertsTE`` build a dispatcher that takes the
-    maximum; layers with other experts are not counted.
-
-    Args:
-        moe_modules: The MoE layers held by this process (under pipeline parallelism, its stage only).
-        ep_size: Expert-parallel group size.
-
-    Returns:
-        The largest ``experts.config.n_routed_experts // ep_size``, or 0 when no layer builds such a
-        dispatcher.
-    """
+    """Return the largest per-rank routed-expert count over the MoE layers this process runs."""
     return max(
         (
             moe.experts.config.n_routed_experts // ep_size
@@ -418,12 +390,7 @@ def max_local_experts_per_rank(moe_modules: Iterable[MoE], ep_size: int) -> int:
     )
 
 
-def apply_ep_to_moe(
-    moe_module: MoE,
-    ep_mesh: DeviceMesh,
-    moe_mesh: DeviceMesh | None = None,
-    max_num_local_experts: int | None = None,
-) -> None:
+def apply_ep_to_moe(moe_module: MoE, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None) -> None:
     """Make one MoE layer expert parallel over ``ep_mesh``.
 
     The routed experts are sharded along the expert dimension and their token dispatcher is
@@ -434,16 +401,12 @@ def apply_ep_to_moe(
         moe_module: The MoE layer; its ``experts`` hold the routed experts.
         ep_mesh: One-dimensional expert-parallel mesh.
         moe_mesh: The full MoE mesh the dispatcher of TE grouped experts may need.
-        max_num_local_experts: Largest per-rank expert count over the MoE layers of this process, from
-            :func:`max_local_experts_per_rank`; ``None`` sizes the dispatcher for this layer alone.
     """
     # GroupedExpertsTEGroupedLinear uses TE's GroupedLinear which creates
     # local experts directly. It doesn't support DTensor wrapping, so we
     # skip distribute_module entirely and just initialize token dispatcher.
     if isinstance(moe_module.experts, GroupedExpertsTE):
-        moe_module.experts.init_token_dispatcher(
-            ep_mesh=ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts
-        )
+        moe_module.experts.init_token_dispatcher(ep_mesh=ep_mesh, moe_mesh=moe_mesh)
         # TE creates rank-local parameters for the experts owned by this EP
         # rank. A combined MoE mesh may fold physical TP peers into EP, so
         # these plain tensors are different expert shards, not TP replicas.
@@ -454,7 +417,7 @@ def apply_ep_to_moe(
         parallelize_module(
             module=moe_module.experts,
             device_mesh=ep_mesh,
-            parallelize_plan=ExpertParallel(max_num_local_experts),
+            parallelize_plan=ExpertParallel(),
         )
 
 
@@ -469,10 +432,11 @@ def apply_ep(model: nn.Module, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None 
     # Prefer nested text modules when present
     _model = get_text_module(_model)
 
-    moe_modules = [m for block in _iter_moe_blocks(model, _model) if (m := _get_moe_module(block)) is not None]
-    max_num_local_experts = max_local_experts_per_rank(moe_modules, ep_mesh.size())
-    for moe_module in moe_modules:
-        apply_ep_to_moe(moe_module, ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts)
+    for block in _iter_moe_blocks(model, _model):
+        moe_module = _get_moe_module(block)
+        if moe_module is None:
+            continue
+        apply_ep_to_moe(moe_module, ep_mesh, moe_mesh=moe_mesh)
 
 
 # Alias of the shared tower taxonomy. Previously a private copy that had drifted
@@ -620,6 +584,33 @@ def _cache_moe_combine_on_recompute(
     return moe_combine_replay.checkpoint_context_fn(context_fn)
 
 
+def _replay_sm100_router_on_recompute(
+    context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]],
+) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
+    """Replay SM100 fused MoE router outputs during activation-checkpoint recompute (Strike #8)."""
+    from nemo_automodel.components.moe.sm100_router import sm100_router_replay
+
+    return sm100_router_replay.checkpoint_context_fn(context_fn)
+
+
+def _replay_torch_ep_permute_on_recompute(
+    context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]],
+) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
+    """Replay Torch-EP token permutation metadata during AC recompute (Wave 6-G: skips nonzero sync + argsort + idx AllGather)."""
+    from nemo_automodel.components.moe.experts import torch_ep_permute_replay
+
+    return torch_ep_permute_replay.checkpoint_context_fn(context_fn)
+
+
+def _cache_moe_dispatch_nvfp4_on_recompute(
+    context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]],
+) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
+    """Cache NVFP4 pre-quantized dispatched activations across AC recompute (Strike #9)."""
+    from nemo_automodel.components.moe.megatron.fused_a2a import moe_dispatch_nvfp4_replay
+
+    return moe_dispatch_nvfp4_replay.checkpoint_context_fn(context_fn)
+
+
 def _uses_moe_recompute_cache(model: nn.Module) -> bool:
     """Return whether any expert module asked for the combine recompute cache."""
     modules = getattr(model, "modules", None)
@@ -640,9 +631,7 @@ def _uses_hybridep_dispatch(model: nn.Module) -> bool:
     )
 
 
-def router_save_checkpoint_policy(
-    hidden_size: int, num_experts: int | tuple[int, ...]
-) -> Callable[..., CheckpointPolicy]:
+def router_save_checkpoint_policy(hidden_size: int, num_experts: int) -> Callable[..., CheckpointPolicy]:
     """Selective-checkpoint policy that saves the MoE router projection and its top-k selection.
 
     Everything else is recomputed. Pinning the routing keeps the recompute's token-to-expert
@@ -650,23 +639,21 @@ def router_save_checkpoint_policy(
 
     Args:
         hidden_size: Width of the router input; the router projection is recognized by its weight shape.
-        num_experts: Number of routed experts, the router's output width. A tuple of counts when
-            MoE layers differ in size; a router of any listed width is recognized.
+        num_experts: Number of routed experts, the router's output width.
 
     Returns:
         A policy for :func:`torch.utils.checkpoint.create_selective_checkpoint_contexts`.
     """
 
     aten = torch.ops.aten
-    expert_counts = num_experts if isinstance(num_experts, tuple) else (num_experts,)
 
     def _is_router_projection(func, args) -> bool:
         if func == aten.mm.default:
-            return len(args) == 2 and any(args[1].shape == (hidden_size, n) for n in expert_counts)
+            return len(args) == 2 and args[1].shape == (hidden_size, num_experts)
         if func == aten.addmm.default:
-            return len(args) >= 3 and any(args[2].shape == (hidden_size, n) for n in expert_counts)
+            return len(args) >= 3 and args[2].shape == (hidden_size, num_experts)
         if func == aten.linear.default:
-            return len(args) >= 2 and any(args[1].shape == (n, hidden_size) for n in expert_counts)
+            return len(args) >= 2 and args[1].shape == (num_experts, hidden_size)
         return False
 
     def _custom_policy(ctx, func, *args, **kwargs):
@@ -726,9 +713,12 @@ def checkpoint_moe_block(
         block,
         _with_attention_backend_snapshot(selective_checkpointing_context_fn),
     )
+    block_context_fn = _replay_sm100_router_on_recompute(block_context_fn)
+    block_context_fn = _replay_torch_ep_permute_on_recompute(block_context_fn)
     block_context_fn = _replay_deepep_dispatch_on_recompute(block_context_fn)
     if uses_hybridep_dispatch:
         block_context_fn = _replay_hybridep_dispatch_on_recompute(block_context_fn)
+        block_context_fn = _cache_moe_dispatch_nvfp4_on_recompute(block_context_fn)
     if uses_moe_recompute_cache:
         # Full-block regions only: an MoE-only region ends at the combine, whose output is held by the
         # consumer outside the region, so its recompute never re-runs the combine and the cache would
@@ -768,7 +758,7 @@ def apply_ac(
     model: nn.Module,
     ignore_router: bool = True,
     hidden_size: int | None = None,
-    num_experts: int | tuple[int, ...] | None = None,
+    num_experts: int | None = None,
     selective: bool = False,
     activation_checkpointing_scope: str | list[str] | tuple[str, ...] = "all",
     moe_only: bool = False,
@@ -781,10 +771,10 @@ def apply_ac(
             outputs so recompute preserves expert assignments (avoids a CheckpointError from
             non-deterministic re-routing changing dispatch shapes). If False, a warning is emitted.
         hidden_size: Hidden dimension size. If None, derived from model.config.hidden_size.
-        num_experts: Number of routed experts, or a tuple of counts when MoE layers differ in size.
-            If None, derived from moe_config first, then falls back to model.config attributes.
-            A model whose ``moe_config`` is ``None`` has no routed experts: its blocks are
-            recomputed in full, with no router outputs saved.
+        num_experts: Number of routed experts. If None, derived from moe_config.n_routed_experts
+            first, then falls back to model.config attributes. A model whose ``moe_config`` is
+            ``None`` has no routed experts: its blocks are recomputed in full, with no router
+            outputs saved.
         selective: If True, applies TorchTitan-style per-op selective activation checkpointing
             (shared with the dense FSDP2 path) to each block. Takes precedence over
             ``ignore_router``; the shared policy saves ``topk``, and HybridEP reuses the
@@ -911,8 +901,7 @@ def apply_ac(
             # recomputed in full below.
             logger.info("Model has no routed experts; activation checkpointing recomputes whole blocks")
         elif hasattr(_inner, "moe_config") and hasattr(_inner.moe_config, "n_routed_experts"):
-            expert_counts = _inner.moe_config.routed_expert_counts
-            num_experts = tuple(expert_counts) if len(expert_counts) > 1 else _inner.moe_config.n_routed_experts
+            num_experts = _inner.moe_config.n_routed_experts
         else:
             cfg = getattr(model, "config", None)
             text_cfg = getattr(cfg, "text_config", None) or getattr(cfg, "llm_config", None) or cfg
@@ -955,7 +944,7 @@ def apply_ac(
         if bool(getattr(block, "_nemo_disable_activation_checkpointing", False)):
             logger.info("Skipping activation checkpointing for model-owned eager block %s", layer_id)
             continue
-        if ignore_router and moe_only:
+        if ignore_router and (moe_only or bool(getattr(block, "_nemo_moe_only_activation_checkpointing", False))):
             # Checkpoint the MoE sub-block alone: attention / linear-attention /
             # residual mixing keep their activations, only the experts (and the
             # dispatch around them) are recomputed. The block itself is not
@@ -965,9 +954,14 @@ def apply_ac(
                 block,
                 _with_attention_backend_snapshot(selective_checkpointing_context_fn),
             )
+            block_context_fn = _replay_sm100_router_on_recompute(block_context_fn)
+            block_context_fn = _replay_torch_ep_permute_on_recompute(block_context_fn)
             block_context_fn = _replay_deepep_dispatch_on_recompute(block_context_fn)
             if uses_hybridep_dispatch:
                 block_context_fn = _replay_hybridep_dispatch_on_recompute(block_context_fn)
+                block_context_fn = _cache_moe_dispatch_nvfp4_on_recompute(block_context_fn)
+            if uses_moe_recompute_cache:
+                block_context_fn = _cache_moe_combine_on_recompute(block_context_fn)
             moe_child = _moe_child(block)
             if moe_child is None:
                 logger.info(
@@ -1176,16 +1170,23 @@ def apply_fsdp(
 
         # Reuse the dense dtype-aware path for model-owned fp32 contracts while
         # leaving EP-owned experts out of the block's dtype and FSDP ownership.
-        parallelizer_utils.fully_shard_by_dtype(
-            block,
-            mesh=fsdp_mesh,
-            mp_policy=mp_policy,
-            offload_policy=offload_policy,
-            fp32_compute_module_names=fp32_compute_module_names,
-            reshard_after_forward=reshard_after_forward,
-            ignored_params=ignored_params or None,
-            model_parallelizer=model_parallelizer,
-        )
+        # Models with ``_customizes_moe_fsdp = True`` (e.g. Inkling2Parallelizer)
+        # own per-block FP32 island discovery and coalescing directly inside
+        # ``_fully_shard_module``; routing through ``fully_shard_by_dtype`` would
+        # pre-split their FP32 islands into separate FSDP units.
+        if getattr(model_parallelizer, "_customizes_moe_fsdp", False):
+            fully_shard_default(block, ignored_params=ignored_params or None)
+        else:
+            parallelizer_utils.fully_shard_by_dtype(
+                block,
+                mesh=fsdp_mesh,
+                mp_policy=mp_policy,
+                offload_policy=offload_policy,
+                fp32_compute_module_names=fp32_compute_module_names,
+                reshard_after_forward=reshard_after_forward,
+                ignored_params=ignored_params or None,
+                model_parallelizer=model_parallelizer,
+            )
 
     # Re-establish weight tying before detecting it: a device/dtype move during
     # from_pretrained (HF replaces param tensors) can silently break a tie set in
@@ -1452,11 +1453,10 @@ def parallelize_model(
     ep_enabled = ep_axis_name is not None and moe_mesh is not None and moe_mesh[ep_axis_name].size() > 1
     if ep_enabled:
         moe_config = _get_model_moe_config(model)
-        # Every distinct per-layer expert count must split evenly across EP ranks.
-        for n_routed_experts in moe_config.routed_expert_counts:
-            assert n_routed_experts % moe_mesh[ep_axis_name].size() == 0, (
-                f"n_routed_experts {n_routed_experts} must be divisible by expert_parallel_degree {moe_mesh[ep_axis_name].size()}"
-            )
+        assert moe_config.n_routed_experts % moe_mesh[ep_axis_name].size() == 0, (
+            f"n_routed_experts {moe_config.n_routed_experts} must be divisible by "
+            f"expert_parallel_degree {moe_mesh[ep_axis_name].size()}"
+        )
 
         apply_ep(model, moe_mesh[ep_axis_name], moe_mesh=moe_mesh)
 

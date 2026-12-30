@@ -26,6 +26,7 @@ import time
 
 from nemo_automodel.components.moe.nccl_ep import finalize_nccl_ep
 from nemo_automodel.shared.recompute_replay import RecomputeReplay, RecomputeReplayRecorder
+from torch.utils._python_dispatch import _disable_current_modes
 
 try:
     from deep_ep import Buffer
@@ -229,6 +230,152 @@ def hybridep_combine_output_cached() -> bool:
 # Checkpoint-recompute replay of HybridEP dispatch layouts; see HybridEPDispatchReplayRecorder.
 hybridep_dispatch_replay: RecomputeReplay[list] = RecomputeReplay(
     "HybridEP dispatch", recorder_factory=HybridEPDispatchReplayRecorder
+)
+
+
+# ── Strike #9: NVFP4 pre-quantized MoE dispatch recompute cache ──────────────
+_DISPATCH_NVFP4_VISIT_COUNT = 0
+_DISPATCH_NVFP4_CUR_VISIT_IDX = 0
+_DISPATCH_NVFP4_LAST_TOTAL: int | None = None
+_DISPATCH_NVFP4_IN_FWD = False
+
+
+def reset_moe_dispatch_nvfp4_state() -> None:
+    """Reset global visit-selection state for Strike #9 NVFP4 dispatch caching."""
+    global _DISPATCH_NVFP4_VISIT_COUNT, _DISPATCH_NVFP4_CUR_VISIT_IDX, _DISPATCH_NVFP4_LAST_TOTAL, _DISPATCH_NVFP4_IN_FWD
+    _DISPATCH_NVFP4_VISIT_COUNT = 0
+    _DISPATCH_NVFP4_CUR_VISIT_IDX = 0
+    _DISPATCH_NVFP4_LAST_TOTAL = None
+    _DISPATCH_NVFP4_IN_FWD = False
+
+
+def _notify_moe_dispatch_nvfp4_replay_enter() -> None:
+    """Transition from forward visit counting to backward replay once per microbatch."""
+    global _DISPATCH_NVFP4_VISIT_COUNT, _DISPATCH_NVFP4_LAST_TOTAL, _DISPATCH_NVFP4_IN_FWD
+    if _DISPATCH_NVFP4_IN_FWD:
+        if _DISPATCH_NVFP4_VISIT_COUNT > 0:
+            _DISPATCH_NVFP4_LAST_TOTAL = _DISPATCH_NVFP4_VISIT_COUNT
+        _DISPATCH_NVFP4_VISIT_COUNT = 0
+        _DISPATCH_NVFP4_IN_FWD = False
+
+
+def should_record_moe_dispatch_nvfp4() -> bool:
+    """Return whether the current MoE visit should cache its NVFP4 pre-quantized dispatch tensor.
+
+    Controlled by ``INKLING2_MOE_DISPATCH_CACHE_VISITS`` (default ``"0"`` disabled):
+      - ``"0"`` / ``"false"`` / ``"none"`` / ``"off"``: disabled
+      - ``"all"`` / ``"true"``: cache every MoE visit
+      - ``"first:N"``: cache visits ``0 .. N-1`` per microbatch
+      - ``"last:N"`` or ``"N"``: count total visits on microbatch 0, then cache last ``N`` visits
+      - ``"every:K"``: cache visits where ``visit_idx % K == 0``
+      - comma-separated indices (e.g. ``"24,25,26"``): cache listed visit indices
+    """
+    global _DISPATCH_NVFP4_VISIT_COUNT, _DISPATCH_NVFP4_CUR_VISIT_IDX, _DISPATCH_NVFP4_IN_FWD
+    spec = os.environ.get("INKLING2_MOE_DISPATCH_CACHE_VISITS", "0").strip().lower()
+    if not spec or spec in ("0", "false", "none", "off"):
+        return False
+
+    visit_idx = _DISPATCH_NVFP4_VISIT_COUNT
+    _DISPATCH_NVFP4_CUR_VISIT_IDX = visit_idx
+    _DISPATCH_NVFP4_VISIT_COUNT += 1
+    _DISPATCH_NVFP4_IN_FWD = True
+
+    if spec in ("all", "true"):
+        return True
+    if spec.startswith("first:"):
+        n = int(spec.split(":", 1)[1])
+        return visit_idx < n
+    if spec.startswith("last:"):
+        n = int(spec.split(":", 1)[1])
+        return _DISPATCH_NVFP4_LAST_TOTAL is not None and visit_idx >= max(0, _DISPATCH_NVFP4_LAST_TOTAL - n)
+    if spec.startswith("every:"):
+        k = int(spec.split(":", 1)[1])
+        return k > 0 and (visit_idx % k) == 0
+    if "," in spec:
+        allowed = {int(tok.strip()) for tok in spec.split(",") if tok.strip()}
+        return visit_idx in allowed
+    # Plain integer "N" is shorthand for "last:N".
+    n = int(spec)
+    if n <= 0:
+        return False
+    return _DISPATCH_NVFP4_LAST_TOTAL is not None and visit_idx >= max(0, _DISPATCH_NVFP4_LAST_TOTAL - n)
+
+
+class MoEDispatchNVFP4Cache(RecomputeReplayRecorder[tuple | None]):
+    """Per-checkpoint-frame cache for NVFP4 pre-quantized dispatched activations (Strike #9).
+
+    Coordinates three handoffs across non-reentrant activation checkpointing:
+      1. Forward (record) -> Recompute (replay) via ``record()`` / ``take()`` of
+         ``(grouped_x, probs_clone, num_rows)`` (or ``None`` when uncached to keep queues aligned).
+      2. ``HybridEPDispatch`` (replay) -> ``_CachedNVFP4GateUpLinear`` (replay) via
+         ``set_pending_grouped_x()`` / ``consume_pending_grouped_x()``.
+      3. ``_CachedNVFP4GateUpLinear`` (``ctx_recompute``) -> ``_CachedNVFP4GateUpLinear.backward``
+         (``ctx_forward`` under ``use_reentrant=False``) via the shared LIFO stack
+         ``push_backward_grouped_x()`` / ``pop_backward_grouped_x()``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_grouped_x = None
+        self._backward_grouped_x_stack: list = []
+
+    def on_replay_enter(self) -> None:
+        _notify_moe_dispatch_nvfp4_replay_enter()
+        offload_first = int(os.environ.get("INKLING2_MOE_DISPATCH_CACHE_OFFLOAD_FIRST", "0") or "0")
+        if offload_first > 0:
+            from nemo_automodel.components.models.inkling2.async_offload import s9_prefetch_ahead
+
+            depth = int(os.environ.get("INKLING2_MOE_DISPATCH_CACHE_PREFETCH", "2") or "2")
+            s9_prefetch_ahead(depth)
+
+    def record(self, value: tuple | None) -> None:
+        if value is not None:
+            offload_first = int(os.environ.get("INKLING2_MOE_DISPATCH_CACHE_OFFLOAD_FIRST", "0") or "0")
+            if offload_first > 0 and _DISPATCH_NVFP4_CUR_VISIT_IDX < offload_first:
+                from nemo_automodel.components.models.inkling2.async_offload import (
+                    OffloadedGroupedTensorRecord,
+                    s9_register_offload,
+                )
+
+                rec = OffloadedGroupedTensorRecord(value[0], value[1], value[2])
+                s9_register_offload(rec)
+                super().record(rec)  # type: ignore[arg-type]
+                return
+        super().record(value)
+
+    def take(self) -> tuple | None:
+        index = self._cursor
+        cached = super().take()
+        if index < len(self._records):
+            self._records[index] = None  # release cache ref immediately
+        if cached is not None and hasattr(cached, "restore"):
+            from nemo_automodel.components.models.inkling2.async_offload import s9_prefetch_ahead
+
+            restored = cached.restore()
+            depth = int(os.environ.get("INKLING2_MOE_DISPATCH_CACHE_PREFETCH", "2") or "2")
+            s9_prefetch_ahead(depth)
+            return restored
+        return cached
+
+    def set_pending_grouped_x(self, grouped_x) -> None:
+        self._pending_grouped_x = grouped_x
+
+    def consume_pending_grouped_x(self):
+        gx = self._pending_grouped_x
+        self._pending_grouped_x = None
+        return gx
+
+    def push_backward_grouped_x(self, grouped_x) -> None:
+        self._backward_grouped_x_stack.append(grouped_x)
+
+    def pop_backward_grouped_x(self):
+        if self._backward_grouped_x_stack:
+            return self._backward_grouped_x_stack.pop()
+        return None
+
+
+moe_dispatch_nvfp4_replay: RecomputeReplay[tuple | None] = RecomputeReplay(
+    "MoE dispatch NVFP4", recorder_factory=MoEDispatchNVFP4Cache
 )
 
 
@@ -766,7 +913,6 @@ class HybridEPDispatch(torch.autograd.Function):
         num_blocks_permute: int | None = None,
         num_blocks_unpermute: int | None = None,
         max_tokens_per_rank: int | None = None,
-        max_local_experts: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, object]:
         """Dispatch hidden states using compact indices or a dense routing map.
 
@@ -793,10 +939,6 @@ class HybridEPDispatch(torch.autograd.Function):
             max_tokens_per_rank: Optional per-rank token capacity for the process-global buffer
                 allocated on the first dispatch (``max(tokens, max_tokens_per_rank)``); later
                 dispatches up to that size then never reallocate the buffer.
-            max_local_experts: Optional largest per-rank expert count over every MoE layer that
-                shares the process-global buffer. The first dispatch allocates for
-                ``max(num_local_experts, max_local_experts)``, so a later layer with more experts
-                does not reallocate the buffer and invalidate handles saved for recompute.
 
         Returns:
             Dispatched hidden states with shape [dispatched_tokens, hidden], grouped by local
@@ -812,15 +954,12 @@ class HybridEPDispatch(torch.autograd.Function):
                 # Size the buffer for the largest micro-batch up front: HybridEP's runtime
                 # reallocation for a larger batch re-creates the inter-node queue pairs.
                 seq_len = max(int(seq_len), int(max_tokens_per_rank))
-            buffer_local_experts = num_local_experts
-            if max_local_experts is not None:
-                buffer_local_experts = max(num_local_experts, max_local_experts)
             fp8_dispatch = False
             init_hybrid_ep_buffer(
                 group,
                 hidden_dim,
                 seq_len,
-                buffer_local_experts,
+                num_local_experts,
                 num_sms_dispatch_api,
                 num_sms_combine_api,
                 fp8_dispatch,
@@ -834,6 +973,25 @@ class HybridEPDispatch(torch.autograd.Function):
             replayed = replay[0].take()
             if replayed is not None:
                 handle, tokens_per_expert, num_permuted_tokens = replayed
+                nvfp4_replay = moe_dispatch_nvfp4_replay.current()
+                if nvfp4_replay is not None and nvfp4_replay[1] == "replay":
+                    cached_nvfp4 = nvfp4_replay[0].take()
+                    if cached_nvfp4 is not None:
+                        cached_grouped_x, cached_probs, cached_num_rows = cached_nvfp4
+                        nvfp4_replay[0].set_pending_grouped_x(cached_grouped_x)
+                        with _disable_current_modes():
+                            dispatched_hidden = x.new_zeros((1,)).expand(cached_num_rows, x.shape[1])
+                            dispatched_probs = cached_probs.clone()
+                        ctx.handle = handle
+                        ctx.pad_multiple = pad_multiple
+                        ctx.fuse_permute = fuse_permute
+                        return (
+                            dispatched_hidden,
+                            dispatched_probs,
+                            None,
+                            tokens_per_expert,
+                            handle,
+                        )
                 replayed_outputs = _hybrid_ep_buffer.dispatch_with_permute(
                     hidden=x,
                     probs=probs,
@@ -934,13 +1092,12 @@ class HybridEPDispatch(torch.autograd.Function):
             # The backward combine is the last HybridEP kernel variant compiled in a training step.
             _jit_stored = True
             store_hybrid_ep_jit_cache()
-        # One entry per forward input (17, ``max_local_experts`` included): autograd rejects a
+        # One entry per forward input (16, ``max_tokens_per_rank`` included): autograd rejects a
         # shorter tuple whenever the wrapper passes every argument.
         return (
             combined_hidden,
             None,
             combined_probs,
-            None,
             None,
             None,
             None,
@@ -1057,7 +1214,6 @@ if HAVE_HYBRIDEP:
         num_blocks_permute: int | None = None,
         num_blocks_unpermute: int | None = None,
         max_tokens_per_rank: int | None = None,
-        max_local_experts: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, object]:
         """Dispatch tokens through HybridEP while retaining dense probability layout.
 
@@ -1080,9 +1236,6 @@ if HAVE_HYBRIDEP:
             max_tokens_per_rank: Optional per-rank token capacity for the process-global buffer
                 allocated on the first dispatch (``max(tokens, max_tokens_per_rank)``); later
                 dispatches up to that size then never reallocate the buffer.
-            max_local_experts: Optional largest per-rank expert count over every MoE layer sharing
-                the process-global buffer; the first dispatch allocates for
-                ``max(num_local_experts, max_local_experts)``.
 
         Returns:
             Dispatched hidden states with shape [dispatched_tokens, hidden], grouped by local
@@ -1107,7 +1260,6 @@ if HAVE_HYBRIDEP:
             num_blocks_permute,
             num_blocks_unpermute,
             max_tokens_per_rank,
-            max_local_experts,
         )
 
     def hybrid_ep_combine(

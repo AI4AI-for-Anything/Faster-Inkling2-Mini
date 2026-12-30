@@ -504,13 +504,10 @@ class _HybridEPManager(_DispatchManager):
         moe_hybridep_capacity_factor: float | None = None,
         moe_hybridep_equal_token_counts: bool = False,
         moe_hybridep_recompute_cache: str = "none",
-        max_num_local_experts: int | None = None,
+        pad_multiple: int | None = None,
     ) -> None:
         self.group = group
         self.num_local_experts = num_local_experts
-        # Per-rank expert count of the process-global buffer: the largest over every MoE layer of this
-        # process, so a later layer with more experts never reallocates the buffer (see HybridEPDispatch).
-        self.max_num_local_experts = max(num_local_experts, max_num_local_experts or 0)
         self.num_experts = num_experts
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -550,7 +547,7 @@ class _HybridEPManager(_DispatchManager):
         # Initialize per-dispatch state; setup_metadata and dispatch fill it,
         # and combine releases the remaining state after removing any token padding.
         self._release_dispatch_state()
-        self.pad_multiple = None
+        self.pad_multiple = pad_multiple
 
         if hybrid_ep_dispatch is None:
             raise ImportError(
@@ -695,7 +692,6 @@ class _HybridEPManager(_DispatchManager):
             num_blocks_permute=self.moe_hybridep_num_blocks_permute,
             num_blocks_unpermute=self.moe_hybridep_num_blocks_unpermute,
             max_tokens_per_rank=self.moe_hybridep_max_tokens_per_rank,
-            max_local_experts=self.max_num_local_experts,
         )
 
         self.tokens_per_expert = tokens_per_expert
@@ -927,19 +923,9 @@ class HybridEPPipelineRuntimeInitializer:
         return capacity if combine_chunk <= 0 else -(-capacity // combine_chunk) * combine_chunk
 
     def _resolve_group_capacity(self, *, num_tokens: int, device: torch.device) -> int:
-        """Return the EP-group maximum JIT capacity for this batch.
-
-        ``prepare()`` runs before every pipeline step, so the group maximum costs an all-reduce and a
-        host read per step. With ``equal_token_counts`` every EP rank dispatches the same row count by
-        contract (fixed-shape batches), so the local capacity is the group maximum, as in ``dispatch()``.
-        Every rank reads the same setting, so either all ranks enter the all-reduce or none does.
-        """
+        """Return the EP-group maximum JIT capacity for this batch."""
         capacity = self.required_capacity(num_tokens)
-        if (
-            self.manager.equal_token_counts
-            or not torch.distributed.is_initialized()
-            or torch.distributed.get_world_size(self.manager.group) == 1
-        ):
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size(self.manager.group) == 1:
             return capacity
 
         group_capacity = torch.tensor(capacity, dtype=torch.int64, device=device)
@@ -1097,7 +1083,6 @@ class MoEFlexTokenDispatcher:
         config: TokenDispatcherConfig,
         ep_group: torch.distributed.ProcessGroup,
         hidden_dim: int | None = None,
-        max_num_local_experts: int | None = None,
     ) -> None:
         """
         Initialize the Flex token dispatcher.
@@ -1108,8 +1093,6 @@ class MoEFlexTokenDispatcher:
             config (TokenDispatcherConfig): Configuration for the transformer model.
             ep_group (torch.distributed.ProcessGroup): Process group for MoE operations.
             hidden_dim: Dispatched token width; required for NCCL-EP initialization.
-            max_num_local_experts: Largest per-rank expert count over every MoE layer of this process. HybridEP
-                sizes its process-global buffer for it; ``None`` means this layer's ``num_local_experts``.
         """
         self.config = config
         self.shared_experts = None
@@ -1210,7 +1193,7 @@ class MoEFlexTokenDispatcher:
                         moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                         moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                         moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
-                        max_num_local_experts=max_num_local_experts,
+                        pad_multiple=self.config.moe_router_expert_pad_multiple,
                     )
                 self._comm_manager = MoEFlexTokenDispatcher.shared_hybridep_manager
                 if (
@@ -1223,6 +1206,7 @@ class MoEFlexTokenDispatcher:
                     self._comm_manager.hybridep_capacity_factor,
                     self._comm_manager.equal_token_counts,
                     self._comm_manager.moe_hybridep_recompute_cache,
+                    self._comm_manager.pad_multiple,
                 ) != (
                     self.config.moe_hybridep_compact_routing,
                     self.config.moe_hybridep_permute_fusion,
@@ -1233,19 +1217,11 @@ class MoEFlexTokenDispatcher:
                     self.config.moe_hybridep_capacity_factor,
                     self.config.moe_hybridep_equal_token_counts,
                     self.config.moe_hybridep_recompute_cache,
+                    self.config.moe_router_expert_pad_multiple,
                 ):
                     raise ValueError(
                         "Shared HybridEP dispatchers must use identical routing, fusion, kernel tuning, and sync-free "
                         "dispatch settings (and the same recompute-cache setting)"
-                    )
-                shared_counts = (self._comm_manager.num_experts, self._comm_manager.num_local_experts)
-                layer_counts = (self.tp_size * self.config.num_moe_experts, self.num_local_experts)
-                if shared_counts != layer_counts:
-                    raise ValueError(
-                        f"A shared HybridEP dispatcher was built for {shared_counts[0]} experts "
-                        f"({shared_counts[1]} per rank) and cannot serve a layer with {layer_counts[0]} experts "
-                        f"({layer_counts[1]} per rank). Set dispatcher_share_token_dispatcher=False for models "
-                        "whose MoE layers differ in expert count."
                     )
             else:
                 self._comm_manager = _HybridEPManager(
@@ -1265,7 +1241,7 @@ class MoEFlexTokenDispatcher:
                     moe_hybridep_capacity_factor=self.config.moe_hybridep_capacity_factor,
                     moe_hybridep_equal_token_counts=self.config.moe_hybridep_equal_token_counts,
                     moe_hybridep_recompute_cache=self.config.moe_hybridep_recompute_cache,
-                    max_num_local_experts=max_num_local_experts,
+                    pad_multiple=self.config.moe_router_expert_pad_multiple,
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(
                 num_experts=self.tp_size * self.config.num_moe_experts,

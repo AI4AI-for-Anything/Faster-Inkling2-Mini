@@ -1012,7 +1012,7 @@ class BackendConfig:
                 "dispatcher_recompute_cache requires dispatcher='hybridep' (the cache is served by the HybridEP "
                 f"combine), got dispatcher='{self.dispatcher}'"
             )
-        if self.dispatcher_recompute_cache == "moe_tail" and self.experts not in ("torch_mm", "gmm"):
+        if self.dispatcher_recompute_cache == "moe_tail" and self.experts not in ("torch_mm", "gmm", "te"):
             raise ValueError(
                 "dispatcher_recompute_cache='moe_tail' requires experts='torch_mm' (the deferred down projection "
                 f"is the torch grouped-GEMM path), got experts='{self.experts}'"

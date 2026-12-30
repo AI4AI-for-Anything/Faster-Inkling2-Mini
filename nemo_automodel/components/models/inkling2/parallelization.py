@@ -14,6 +14,7 @@
 
 """Inkling precision policy on Automodel's shared FSDP and expert parallelizers."""
 
+import os
 from collections.abc import Iterator
 from dataclasses import replace
 
@@ -26,7 +27,6 @@ from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
-from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 FP32_MODULES = (
     "attn_query",
@@ -45,14 +45,13 @@ def _is_fp32_module_name(name: str) -> bool:
 
     Args:
         name: Module name relative to the module being sharded; activation
-            checkpoint wrappers add ``_checkpoint_wrapped_module`` segments
-            (including between ``mlp`` and ``gate`` under submodule AC).
+            checkpoint wrappers add a ``_checkpoint_wrapped_module`` segment.
 
     Returns:
-        True when the canonical name equals or ends with an ``FP32_MODULES`` entry.
+        True when the name equals or ends with an ``FP32_MODULES`` entry.
     """
-    canonical = canonical_parameter_fqn(name)
-    return any(canonical == suffix or canonical.endswith("." + suffix) for suffix in FP32_MODULES)
+    name = name.replace("._checkpoint_wrapped_module", "")
+    return any(name == suffix or name.endswith("." + suffix) for suffix in FP32_MODULES)
 
 
 def iter_fp32_islands(module: nn.Module, owned: set[nn.Parameter]) -> Iterator[nn.Module]:
@@ -90,7 +89,7 @@ def iter_fp32_islands(module: nn.Module, owned: set[nn.Parameter]) -> Iterator[n
 
 
 def _shard(
-    module: nn.Module,
+    module: nn.Module | list[nn.Module],
     *,
     mesh: DeviceMesh,
     mp_policy: MixedPrecisionPolicy | None,
@@ -98,17 +97,9 @@ def _shard(
     reshard_after_forward: bool | int | None,
     owned: set[nn.Parameter],
 ) -> None:
-    """Make ``module`` one FSDP unit that leaves already-owned parameters alone.
-
-    Args:
-        module: Module whose remaining parameters become one FSDP unit.
-        mesh: One-dimensional DP shard mesh or two-dimensional HSDP mesh.
-        mp_policy: Compute policy of this unit.
-        offload_policy: Shared parameter storage/offload policy.
-        reshard_after_forward: Shared FSDP reshard setting.
-        owned: Parameters owned elsewhere; only those inside ``module`` are passed on.
-    """
-    module_param_ids = {id(param) for param in module.parameters()}
+    """Make ``module`` (or a coalesced module group) one FSDP unit leaving already-owned parameters alone."""
+    modules = module if isinstance(module, list) else [module]
+    module_param_ids = {id(param) for mod in modules for param in mod.parameters()}
     ignored = {param for param in owned if id(param) in module_param_ids}
     fully_shard(
         module,
@@ -145,7 +136,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         ):
             raise ValueError("Inkling2 FSDP compute requires float32 or bfloat16")
         from .attention import Inkling2Attention
-        from .layers import Inkling2MoE, ShortConvolution
+        from .layers import ShortConvolution
         from .model import Inkling2ForCausalLM
 
         if not isinstance(model, Inkling2ForCausalLM):
@@ -154,7 +145,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         cp_mesh = device_mesh["cp"] if device_mesh is not None and "cp" in (device_mesh.mesh_dim_names or ()) else None
         model.cp_mesh = cp_mesh if cp_mesh is not None and cp_mesh.size() > 1 else None
         for module in model.modules():
-            if isinstance(module, (Inkling2Attention, ShortConvolution, Inkling2MoE)):
+            if isinstance(module, (Inkling2Attention, ShortConvolution)):
                 module.cp_mesh = model.cp_mesh
         from .vision import Inkling2VisionEncoder
 
@@ -217,16 +208,33 @@ class Inkling2Parallelizer(ModelParallelizer):
             fp32_policy = (
                 None if mp_policy is None else replace(mp_policy, param_dtype=torch.float32, reduce_dtype=torch.float32)
             )
-            for island in iter_fp32_islands(module, owned):
+            islands = list(iter_fp32_islands(module, owned))
+            if islands and os.environ.get("INKLING2_COALESCE_FP32_FSDP", "1") != "0" and len(islands) > 1:
+                # Coalescing multiple sibling FP32 submodules into one FSDP2 unit requires
+                # reshard_after_forward=False so the first submodule's post-forward hook does
+                # not reshard sibling parameters before later submodules (or AC recompute) use
+                # them. Total FP32 island size is ~1.2 MB/layer (~28 MB across 24 layers).
                 _shard(
-                    island,
+                    islands,
                     mesh=mesh,
                     mp_policy=fp32_policy,
                     offload_policy=offload_policy,
-                    reshard_after_forward=reshard_after_forward,
+                    reshard_after_forward=False,
                     owned=owned,
                 )
-                owned.update(island.parameters())
+                for island in islands:
+                    owned.update(island.parameters())
+            else:
+                for island in islands:
+                    _shard(
+                        island,
+                        mesh=mesh,
+                        mp_policy=fp32_policy,
+                        offload_policy=offload_policy,
+                        reshard_after_forward=reshard_after_forward,
+                        owned=owned,
+                    )
+                    owned.update(island.parameters())
         if not isinstance(module, FSDPModule):
             _shard(
                 module,

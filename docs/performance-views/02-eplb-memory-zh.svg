@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 232" role="img" aria-label="4卡典型层专家负载偏斜对比与 28.5 GiB 富余显存组合方案性价比对比">
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans CJK SC",sans-serif}</style>
+<rect width="100%" height="100%" fill="#ffffff"/>
+
+<rect x="10" y="10" width="430" height="212" rx="8" fill="#fafaf9" stroke="#e7e5e4"/>
+<text x="22" y="31" font-size="11.3" font-weight="700" fill="#1c1917">A. 典型层各卡专家流量（相对均值 1.0×，深绿按总体命中率示意）</text>
+<text x="112" y="52" text-anchor="middle" font-size="10.2" font-weight="700" fill="#991b1b">默认顺序放置 (32槽/卡)</text>
+<line x1="26" y1="128" x2="206" y2="128" stroke="#a8a29e" stroke-dasharray="3,2"/>
+<rect x="36" y="88" width="28" height="88" rx="3" fill="#dc2626"/>
+<text x="50" y="83" text-anchor="middle" font-size="9.2" font-weight="700" fill="#7f1d1d">1.85×</text>
+<text x="50" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡0</text>
+<rect x="78" y="120" width="28" height="56" rx="3" fill="#f87171"/>
+<text x="92" y="115" text-anchor="middle" font-size="9.2" font-weight="700" fill="#7f1d1d">1.18×</text>
+<text x="92" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡1</text>
+<rect x="120" y="147" width="28" height="29" rx="3" fill="#cbd5e1"/>
+<text x="134" y="142" text-anchor="middle" font-size="9.2" font-weight="700" fill="#7f1d1d">0.62×</text>
+<text x="134" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡2</text>
+<rect x="162" y="160" width="28" height="16" rx="3" fill="#cbd5e1"/>
+<text x="176" y="155" text-anchor="middle" font-size="9.2" font-weight="700" fill="#7f1d1d">0.35×</text>
+<text x="176" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡3</text>
+<text x="112" y="210" text-anchor="middle" font-size="9.3" fill="#991b1b">全步本地命中 25% · 通信 4.08 s/步</text>
+<text x="326" y="52" text-anchor="middle" font-size="10.2" font-weight="700" fill="#166534">Loop-Aware EPLB v2 (44槽/卡)</text>
+<line x1="236" y1="128" x2="424" y2="128" stroke="#a8a29e" stroke-dasharray="3,2"/>
+<text x="426" y="125" text-anchor="end" font-size="8.8" fill="#78716c">1.0×</text>
+<rect x="248" y="128" width="28" height="48" rx="3" fill="#bbf7d0" stroke="#16a34a" stroke-width="0.7"/>
+<rect x="248" y="146" width="28" height="30" rx="3" fill="#166534"/>
+<text x="262" y="123" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">1.02×</text>
+<text x="262" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡0</text>
+<rect x="290" y="128" width="28" height="48" rx="3" fill="#bbf7d0" stroke="#16a34a" stroke-width="0.7"/>
+<rect x="290" y="146" width="28" height="30" rx="3" fill="#166534"/>
+<text x="304" y="123" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">1.00×</text>
+<text x="304" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡1</text>
+<rect x="332" y="129" width="28" height="47" rx="3" fill="#bbf7d0" stroke="#16a34a" stroke-width="0.7"/>
+<rect x="332" y="147" width="28" height="29" rx="3" fill="#166534"/>
+<text x="346" y="124" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">0.99×</text>
+<text x="346" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡2</text>
+<rect x="374" y="129" width="28" height="47" rx="3" fill="#bbf7d0" stroke="#16a34a" stroke-width="0.7"/>
+<rect x="374" y="147" width="28" height="29" rx="3" fill="#166534"/>
+<text x="388" y="124" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">0.99×</text>
+<text x="388" y="191" text-anchor="middle" font-size="9.4" fill="#57534e">卡3</text>
+<text x="326" y="210" text-anchor="middle" font-size="9.3" font-weight="700" fill="#166534">全步本地命中 63.3% · 通信 2.22 s/步</text>
+<rect x="452" y="10" width="518" height="212" rx="8" fill="#ffffff" stroke="#e7e5e4"/>
+<text x="466" y="31" font-size="11.3" font-weight="700" fill="#1c1917">B. 相对 EPLB v1，各组合方案每多占 1 GiB 显存的平均省时（ms/GiB）</text>
+<line x1="626.0" y1="44" x2="626.0" y2="188" stroke="#f5f5f4"/>
+<text x="626.0" y="204" text-anchor="middle" font-size="9" fill="#78716c">0</text>
+<line x1="659.0" y1="44" x2="659.0" y2="188" stroke="#f5f5f4"/>
+<text x="659.0" y="204" text-anchor="middle" font-size="9" fill="#78716c">5</text>
+<line x1="692.0" y1="44" x2="692.0" y2="188" stroke="#f5f5f4"/>
+<text x="692.0" y="204" text-anchor="middle" font-size="9" fill="#78716c">10</text>
+<line x1="725.0" y1="44" x2="725.0" y2="188" stroke="#f5f5f4"/>
+<text x="725.0" y="204" text-anchor="middle" font-size="9" fill="#78716c">15</text>
+<line x1="758.0" y1="44" x2="758.0" y2="188" stroke="#f5f5f4"/>
+<text x="758.0" y="204" text-anchor="middle" font-size="9" fill="#78716c">20</text>
+<text x="776" y="204" font-size="9" fill="#78716c">ms/GiB</text>
+<text x="618" y="63" text-anchor="end" font-size="9.9" font-weight="600" fill="#292524">EPLB v2 (+32 副本)</text>
+<rect x="626" y="51" width="116.2" height="16" rx="3" fill="#166534"/>
+<text x="748.2" y="63" font-size="9.3" font-weight="700" fill="#166534">17.6 · +17.7G → -311ms (71.5k, 余11.3G)</text>
+<text x="618" y="91" text-anchor="end" font-size="9.9" font-weight="600" fill="#292524">EPLB v2 (+48 副本+4缓存)</text>
+<rect x="626" y="79" width="102.3" height="16" rx="3" fill="#0f766e"/>
+<text x="734.3" y="91" font-size="9.3" font-weight="700" fill="#0f766e">15.5 · +26.8G → -416ms (72.0k, 余0.1G)</text>
+<text x="618" y="119" text-anchor="end" font-size="9.9" font-weight="600" fill="#292524">+16 副本 + 注意力复用</text>
+<rect x="626" y="107" width="99.7" height="16" rx="3" fill="#1d4ed8"/>
+<text x="731.7" y="119" font-size="9.3" font-weight="700" fill="#1d4ed8">15.1 · +24.3G → -368ms (71.7k, 余2.4G)</text>
+<text x="618" y="147" text-anchor="end" font-size="9.9" font-weight="600" fill="#292524">+16 副本 + 18次MoE缓存</text>
+<rect x="626" y="135" width="60.7" height="16" rx="3" fill="#b45309"/>
+<text x="692.7" y="147" font-size="9.3" font-weight="700" fill="#b45309">9.2 · +27.0G → -248ms (71.2k, 慢于+32)</text>
+<text x="618" y="175" text-anchor="end" font-size="9.9" font-weight="600" fill="#292524">关闭 6 层整层重算 (AC)</text>
+<rect x="626" y="163" width="34" height="16" rx="3" fill="#fef2f2" stroke="#dc2626" stroke-dasharray="3,2"/>
+<text x="666" y="175" font-size="9.3" font-weight="700" fill="#991b1b">+25.0G → OOM 显存溢出</text>
+</svg>

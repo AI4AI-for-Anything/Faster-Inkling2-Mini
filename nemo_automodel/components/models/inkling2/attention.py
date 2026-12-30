@@ -14,6 +14,7 @@
 
 """Learned-relative GQA with eager reference and compiled training attention."""
 
+import os
 import weakref
 from typing import Literal, NamedTuple
 
@@ -21,6 +22,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
+
+from nemo_automodel.components.models.common import initialize_linear_module
 from torch.nn import functional as F
 from torch.utils._python_dispatch import _disable_current_modes
 
@@ -28,7 +31,7 @@ from .config import Inkling2TextConfig
 from .context_parallel import convolution_prefix, gather_preceding
 from .flex_attention import Inkling2FlexAttention
 from .layers import L2Clip, ShortConvolution, gate_context, value_norm
-from .triton_attention import relative_attention
+from .triton_attention import relative_attention, relative_attention_gated
 
 # Key layout of the most recent token layout, per number of exchanged keys; every layer with that number reuses it.
 _KEY_LAYOUTS: dict[int, tuple[weakref.ref, weakref.ref, torch.Tensor, torch.Tensor]] = {}
@@ -60,9 +63,6 @@ def _preceding_reach(valid: torch.Tensor, positions: torch.Tensor, mesh: DeviceM
     with _disable_current_modes():
         first = valid.long().argmax(dim=1, keepdim=True)
         start = torch.where(valid.gather(1, first), positions.gather(1, first), 0).max()
-        # A first document may start at a nonzero position without its earlier tokens; no more keys
-        # precede a rank than the shards before it hold.
-        start = start.clamp_max(mesh.get_local_rank() * valid.shape[1])
         dist.all_reduce(start, op=dist.ReduceOp.MAX, group=mesh.get_group())
         reach = int(start)
     _REACH["reach"] = (weakref.ref(valid), weakref.ref(positions), reach)
@@ -118,6 +118,7 @@ class Inkling2Attention(nn.Module):
         *,
         dtype: torch.dtype,
         backend: Literal["eager", "flex", "triton"] = "eager",
+        linear_backend: str = "torch",
     ) -> None:
         super().__init__()
         self.cp_mesh: DeviceMesh | None = None
@@ -148,10 +149,43 @@ class Inkling2Attention(nn.Module):
             q_size,
             self.heads,
         )
+        self.qrg_split_sizes = (
+            q_size,
+            self.heads * config.d_rel,
+            q_size,
+            self.heads,
+        )
         # Preserve the source's fused [Q, K, V, R, gate, sink, padding] row layout.
-        padded_rows = sum(self.split_sizes) + (-sum(self.split_sizes) % 8)
-        self.qkvr = nn.Linear(config.hidden_size, padded_rows, bias=config.q_bias, dtype=dtype)
-        self.wo_ud = nn.Linear(q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
+        # Align to 32 when using Transformer Engine so both MXFP8 (divisible by 32) and NVFP4 (divisible by 16)
+        # run directly on TE FP4/FP8 Tensor Cores without silently falling back to BF16 nn.Linear.
+        row_align = 32 if linear_backend == "te" else 8
+        padded_rows = sum(self.split_sizes) + (-sum(self.split_sizes) % row_align)
+        self.split_kv = (
+            linear_backend == "te"
+            and os.environ.get("INKLING2_SPLIT_KV_PROJ", "1") != "0"
+            and (not self.is_local or layer_idx in config.loop_core_layers)
+            and kv_size % 16 == 0
+            and config.hidden_size % 16 == 0
+            and q_size % 16 == 0
+        )
+        if self.split_kv:
+            qrg_padded = sum(self.qrg_split_sizes) + (-sum(self.qrg_split_sizes) % row_align)
+            self.qrg = initialize_linear_module("te", config.hidden_size, qrg_padded, bias=config.q_bias, dtype=dtype)
+            self.k_proj = initialize_linear_module("te", config.hidden_size, kv_size, bias=config.q_bias, dtype=dtype)
+            self.v_proj = initialize_linear_module("te", config.hidden_size, kv_size, bias=config.q_bias, dtype=dtype)
+            self.wo_ud = initialize_linear_module("te", q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
+        elif linear_backend == "te" and padded_rows % 16 == 0 and config.hidden_size % 16 == 0 and q_size % 16 == 0:
+            self.qkvr = initialize_linear_module("te", config.hidden_size, padded_rows, bias=config.q_bias, dtype=dtype)
+            self.wo_ud = initialize_linear_module("te", q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
+        else:
+            if os.environ.get("INKLING2_SM100_MXFP8_DENSE", "0") == "1":
+                from .sm100_mxfp8 import SM100MXFP8Linear
+
+                self.qkvr = SM100MXFP8Linear(config.hidden_size, padded_rows, bias=config.q_bias, dtype=dtype)
+                self.wo_ud = SM100MXFP8Linear(q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
+            else:
+                self.qkvr = nn.Linear(config.hidden_size, padded_rows, bias=config.q_bias, dtype=dtype)
+                self.wo_ud = nn.Linear(q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
         self.relative_table = nn.Parameter(torch.empty(config.d_rel, self.rel_extent, dtype=dtype))
         self.q_l2_clip = L2Clip(self.heads, self.head_dim, config.qk_l2_clip_threshold, learned_scale=True)
         self.k_l2_clip = L2Clip(
@@ -184,11 +218,20 @@ class Inkling2Attention(nn.Module):
     @torch.no_grad()
     def reset_parameters(self, init_std: float) -> None:
         """Initialize fused projections, relative table, scales and convolution weights."""
-        nn.init.normal_(self.qkvr.weight, std=init_std)
-        self.qkvr.weight[sum(self.split_sizes) :].zero_()
+        if self.split_kv:
+            nn.init.normal_(self.qrg.weight, std=init_std)
+            self.qrg.weight[sum(self.qrg_split_sizes) :].zero_()
+            nn.init.normal_(self.k_proj.weight, std=init_std)
+            nn.init.normal_(self.v_proj.weight, std=init_std)
+            for proj in (self.qrg, self.k_proj, self.v_proj):
+                if getattr(proj, "bias", None) is not None and proj.bias.numel() > 0:
+                    proj.bias.zero_()
+        else:
+            nn.init.normal_(self.qkvr.weight, std=init_std)
+            self.qkvr.weight[sum(self.split_sizes) :].zero_()
+            if self.qkvr.bias is not None:
+                self.qkvr.bias.zero_()
         nn.init.normal_(self.wo_ud.weight, std=init_std)
-        if self.qkvr.bias is not None:
-            self.qkvr.bias.zero_()
         if self.wo_ud.bias is not None:
             self.wo_ud.bias.zero_()
         nn.init.normal_(self.relative_table, std=init_std)
@@ -211,18 +254,33 @@ class Inkling2Attention(nn.Module):
             No input is mutated; future and padding keys contribute zero.
         """
         batch, sequence, _ = sources.q.shape
-        projections = self.qkvr(sources.q)[..., : sum(self.split_sizes)].split(self.split_sizes, -1)
-        q, k, v, r, gate, sink = projections
-        q_end = self.split_sizes[0]
-        k_end = q_end + self.split_sizes[1]
-        v_end = k_end + self.split_sizes[2]
-        # Full-attention layers, and local layers in later loop passes, give K and V
-        # their own inputs. Invoke the module so LoRA updates and FSDP gather hooks
-        # also apply to those rows.
-        if sources.k is not sources.q:
-            k = self._project_rows(sources.k, q_end, k_end)
-        if sources.v is not sources.q:
-            v = self._project_rows(sources.v, k_end, v_end)
+        if self.split_kv:
+            raw_qrg = self.qrg(sources.q)
+            qrg_pad = raw_qrg.shape[-1] - sum(self.qrg_split_sizes)
+            if qrg_pad > 0:
+                q, r, gate, sink = raw_qrg.split((*self.qrg_split_sizes, qrg_pad), -1)[:-1]
+            else:
+                q, r, gate, sink = raw_qrg.split(self.qrg_split_sizes, -1)
+            k = self.k_proj(sources.k)
+            v = self.v_proj(sources.v)
+        else:
+            raw_proj = self.qkvr(sources.q)
+            pad_cols = raw_proj.shape[-1] - sum(self.split_sizes)
+            if pad_cols > 0:
+                projections = raw_proj.split((*self.split_sizes, pad_cols), -1)[:-1]
+            else:
+                projections = raw_proj.split(self.split_sizes, -1)
+            q, k, v, r, gate, sink = projections
+            q_end = self.split_sizes[0]
+            k_end = q_end + self.split_sizes[1]
+            v_end = k_end + self.split_sizes[2]
+            # Full-attention layers, and local layers in later loop passes, give K and V
+            # their own inputs. Invoke the module so LoRA updates and FSDP gather hooks
+            # also apply to those rows.
+            if sources.k is not sources.q:
+                k = self._project_rows(sources.k, q_end, k_end)
+            if sources.v is not sources.q:
+                v = self._project_rows(sources.v, k_end, v_end)
         # K and V share one exchange of their convolution histories under CP.
         count = min(self.k_sconv.width - 1, sequence)
         tails = torch.cat((k[:, -count:], v[:, -count:]), dim=-1)
@@ -272,6 +330,24 @@ class Inkling2Attention(nn.Module):
             key_positions, key_valid = _key_layout(valid, positions, self.cp_mesh, halo)
             query_offset = halo
         if self.triton and q.is_cuda:
+            gated = relative_attention_gated(
+                q,
+                k,
+                v,
+                relative=r,
+                table=self.relative_table,
+                sink=sink,
+                gate=gate,
+                valid=valid,
+                positions=positions,
+                key_valid=key_valid,
+                key_positions=key_positions,
+                query_offset=query_offset,
+                window=self.window if self.is_local else None,
+            )
+            if gated is not None:
+                projected = self.wo_ud(gated)
+                return projected * valid.unsqueeze(-1) if self.o_bias else projected
             context = relative_attention(
                 q,
                 k,
@@ -340,16 +416,13 @@ class Inkling2Attention(nn.Module):
             end: Row after the block.
 
         Returns:
-            Tensor of shape [batch, sequence, end - start]. A plain linear layer without forward hooks
-            or forward pre-hooks computes only these rows; a wrapped one (for example LoRA) or a hooked
-            one (for example a GradientSketch target) runs whole and is sliced.
+            Tensor of shape [batch, sequence, end - start]. A plain linear layer computes
+            only these rows; a wrapped one (for example LoRA) runs whole and is sliced.
         """
-        # nn.Module has no public query for its hooks, so the hook registries are read here: a hooked or
-        # wrapped qkvr runs whole so that its hooks and wrappers see the K and V inputs, and a plain one
-        # keeps the row slice, which is cheaper than projecting every row for K and V.
-        if type(self.qkvr) is not nn.Linear or self.qkvr._forward_hooks or self.qkvr._forward_pre_hooks:
+        # Avoid running the full 8640-row projection just to slice 1024 KV rows for plain nn.Linear or te.Linear.
+        if type(self.qkvr).__name__ not in ("Linear", "SM100MXFP8Linear"):
             return self.qkvr(source)[..., start:end]
-        bias = None if self.qkvr.bias is None else self.qkvr.bias[start:end]
+        bias = None if getattr(self.qkvr, "bias", None) is None or self.qkvr.bias.numel() == 0 else self.qkvr.bias[start:end]
         return F.linear(source, self.qkvr.weight[start:end], bias)
 
     def _eager(

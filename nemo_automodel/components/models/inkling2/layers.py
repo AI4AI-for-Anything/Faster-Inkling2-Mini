@@ -15,11 +15,12 @@
 
 """Differentiable Inkling2 primitives and the common MoE integration."""
 
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
-from typing import TypeAlias, cast
+from typing import cast
 
 import torch
 from torch import nn
@@ -30,15 +31,32 @@ from torch.utils._python_dispatch import _disable_current_modes
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.layers import Gate, MoE
-from nemo_automodel.components.utils.compile_utils import configure_torch_dynamo
+from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
+from nemo_automodel.components.moe.layers import MoE
 
 from .config import Inkling2TextConfig
 from .context_parallel import convolution_prefix
+from .triton_activation import capped_swiglu_forward as _one_pass_swiglu_forward
 from .triton_activation import capped_swiglu_gradient as _one_pass_swiglu_gradient
 from .triton_convolution import HAVE_TRITON as _HAVE_TRITON
 from .triton_convolution import static_convolution as _tiled_static_convolution
+from .cuda_ops import (
+    can_use_cuda_accum_close as _can_use_cuda_accum_close,
+    can_use_cuda_attnres as _can_use_cuda_attnres,
+    can_use_cuda_l2clip as _can_use_cuda_l2clip,
+    can_use_cuda_value_norm as _can_use_cuda_value_norm,
+    cuda_accumulate as _cuda_accumulate,
+    cuda_attnres as _cuda_attnres,
+    cuda_close_block as _cuda_close_block,
+    cuda_l2clip as _cuda_l2clip,
+    cuda_value_norm as _cuda_value_norm,
+)
+from .triton_message_controller import (
+    can_use_triton_mc as _can_use_triton_mc,
+    can_use_triton_mc_3way as _can_use_triton_mc_3way,
+    fused_control_normalize as _triton_control_normalize,
+    fused_control_normalize_3way as _triton_control_normalize_3way,
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +70,14 @@ class ResidualState:
 
     blocks: tuple[torch.Tensor, ...]
     partial: torch.Tensor
+
+
+if ResidualState not in torch.utils._pytree.SUPPORTED_NODES:
+    torch.utils._pytree.register_pytree_node(
+        ResidualState,
+        lambda state: ([*state.blocks, state.partial], len(state.blocks)),
+        lambda leaves, n_blocks: ResidualState(tuple(leaves[:n_blocks]), leaves[n_blocks]),
+    )
 
 
 def _mix_sources(
@@ -138,7 +164,8 @@ def _mix_normalize_core(
         mixed = list(_mix_core(blocks, partial, queries, normalize_values))
     width = mixed[0].shape[-1]
     return tuple(
-        F.rms_norm(mixture, (width,), weight, eps).to(weight.dtype) for mixture, weight in zip(mixed, norm_weights)
+        F.rms_norm(mixture, (width,), weight.float() if mixture.dtype == torch.float32 and weight.dtype != torch.float32 else weight, eps).to(weight.dtype)
+        for mixture, weight in zip(mixed, norm_weights)
     )
 
 
@@ -165,10 +192,34 @@ def _control_core(
         [value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6) for value in (destination, message)],
         dim=-1,
     )
-    hidden = F.linear(normalized.to(down_weight.dtype), down_weight).float()
-    gain = torch.tanh(F.linear(hidden, gain_weight.float()))
-    forget = torch.tanh(F.linear(hidden, forget_weight.float()))
+    # Run low-rank gate projections on BF16 Tensor Cores (instead of FP32 SIMT sgemm) while keeping
+    # tanh and residual gating in FP32. Concatenating gain/forget weights fuses two small GEMMs into one.
+    hidden = F.linear(normalized.to(down_weight.dtype), down_weight)
+    if gain_weight.dtype == torch.bfloat16 and forget_weight.dtype == torch.bfloat16:
+        gate_pair = F.linear(hidden, torch.cat((gain_weight, forget_weight), dim=0)).float()
+        gain_pre, forget_pre = gate_pair.chunk(2, dim=-1)
+        gain = torch.tanh(gain_pre)
+        forget = torch.tanh(forget_pre)
+    else:
+        hidden_f = hidden.float()
+        gain = torch.tanh(F.linear(hidden_f, gain_weight.float()))
+        forget = torch.tanh(F.linear(hidden_f, forget_weight.float()))
     return (1 - forget) * destination + gain * message
+
+
+def _control_normalize_core(
+    destination: torch.Tensor,
+    message: torch.Tensor,
+    down_weight: torch.Tensor,
+    gain_weight: torch.Tensor,
+    forget_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Fused MessageController + RMSNorm: avoids writing/re-reading an FP32 [B, S, H] intermediate."""
+    controlled = _control_core(destination, message, down_weight, gain_weight, forget_weight)
+    nw = norm_weight.float() if controlled.dtype == torch.float32 and norm_weight.dtype != torch.float32 else norm_weight
+    return F.rms_norm(controlled, (controlled.shape[-1],), nw, eps).to(norm_weight.dtype)
 
 
 def _normalize_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -182,7 +233,7 @@ def _normalize_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
     Returns:
         Tensor of x's shape in the weight's dtype.
     """
-    return F.rms_norm(x.float(), (x.shape[-1],), weight, eps).to(weight.dtype)
+    return F.rms_norm(x.float(), (x.shape[-1],), weight.float() if weight.dtype != torch.float32 else weight, eps).to(weight.dtype)
 
 
 def _value_norm_core(value: torch.Tensor, eps: float) -> torch.Tensor:
@@ -428,6 +479,7 @@ def _scaled_clip_core(x: torch.Tensor, scale: torch.Tensor, threshold: float, ta
 _mix = _mix_core
 _mix_normalize = _mix_normalize_core
 _control = _control_core
+_control_normalize = _control_normalize_core
 _normalize = _normalize_core
 _value_norm = _value_norm_core
 _gate = _gate_core
@@ -439,6 +491,10 @@ _clip = _clip_core
 _scaled_clip = _scaled_clip_core
 _CORES_COMPILED = False
 _ACTIVATION_COMPILED = False
+# The depth mixture alone compiles one variant per source count (half the depth) for every class of
+# batch shape and gradient mode a process runs. Dynamo checks accumulated_recompile_limit, 256 by
+# default, before recompile_limit, and compile_variants leaves it as it is: a chain stops at 256 variants.
+_CORE_VARIANTS = 256
 
 
 def _compiled(core: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
@@ -471,20 +527,21 @@ def compile_cores() -> None:
     per operation. Compilation is lazy (at the first call). Compiled
     numerics are allclose to eager, not bitwise-identical.
     """
-    global _mix, _mix_normalize, _control, _normalize, _value_norm, _gate, _accumulate, _close
+    global _mix, _mix_normalize, _control, _control_normalize, _normalize, _value_norm, _gate, _accumulate, _close
     global _dynamic_convolution, _clip, _scaled_clip, _CORES_COMPILED
     if _CORES_COMPILED:
         return
-    # The depth mixture alone compiles one variant per source count (half the depth) for every class
-    # of batch shape and gradient mode a process runs: raise dynamo's recompile limit to the shared
-    # setting. Dynamo also checks accumulated_recompile_limit, 256 by default, so a chain holds at most
-    # 256 variants; with fullgraph=True a chain that reaches a limit raises instead of running eagerly.
-    configure_torch_dynamo()
     compile_activation()
     _mix = _compiled(_mix_core)
     _mix_normalize = _compiled(_mix_normalize_core)
     _control = _compiled(_control_core)
-    _normalize = _compiled(_normalize_core)
+    _control_normalize = _compiled(_control_normalize_core)
+    _eager_norm = (
+        os.environ.get("INKLING2_EAGER_NORM", "0") == "1"
+        or bool(os.environ.get("INKLING2_MOE_ONLY_AC_LAYERS", "").strip())
+        or bool(os.environ.get("INKLING2_OFFLOAD_LOOP_PASSES", "").strip())
+    )
+    _normalize = _normalize_core if _eager_norm else _compiled(_normalize_core)
     _value_norm = _compiled(_value_norm_core)
     _gate = _compiled(_gate_core)
     _accumulate = _compiled(_accumulate_core)
@@ -502,6 +559,21 @@ def compile_activation() -> None:
         return
     _swiglu = _compiled(_swiglu_core)
     _ACTIVATION_COMPILED = True
+
+
+def compile_variants() -> AbstractContextManager[None]:
+    """Allow a compiled chain ``_CORE_VARIANTS`` variants instead of dynamo's default recompile limit.
+
+    One chain serves several source counts, query counts, storage dtypes, batch shapes and
+    gradient modes. Only ``recompile_limit`` is raised. Dynamo checks ``accumulated_recompile_limit``
+    (256 by default) first, and that one is not raised here, so a chain holds at most 256 variants.
+    The chains are compiled with ``fullgraph=True``, so a chain that reaches the limit raises
+    ``FailOnRecompileLimitHit`` instead of running eagerly.
+    """
+    if not _CORES_COMPILED:
+        return nullcontext()
+    limit = max(torch._dynamo.config.recompile_limit, _CORE_VARIANTS)
+    return torch._dynamo.config.patch(recompile_limit=limit)
 
 
 def outside_dispatch_modes() -> AbstractContextManager[None]:
@@ -525,6 +597,10 @@ def residual_mix(state: ResidualState, queries: torch.Tensor, *, normalize_value
     Returns:
         One FP32 tensor [batch, sequence, hidden] per query, without mutating state.
     """
+    sources = (*state.blocks, state.partial)
+    if _CORES_COMPILED and _can_use_cuda_attnres(sources, queries, None):
+        with _disable_current_modes():
+            return _cuda_attnres(sources, queries, normalize_values=normalize_values)
     return _mix(state.blocks, state.partial, queries, normalize_values)
 
 
@@ -543,6 +619,9 @@ def normalize(x: torch.Tensor, norm: nn.RMSNorm) -> torch.Tensor:
 
 def value_norm(value: torch.Tensor, eps: float) -> torch.Tensor:
     """Normalize value heads [batch, sequence, heads, head_dim] without a learned gain."""
+    if _CORES_COMPILED and _can_use_cuda_value_norm(value):
+        with _disable_current_modes():
+            return _cuda_value_norm(value, eps)
     return _value_norm(value, eps)
 
 
@@ -556,11 +635,17 @@ def gate_context(context: torch.Tensor, gate: torch.Tensor, valid: torch.Tensor)
 
 def accumulate(partial: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
     """Return the FP32 sum of the current block and a sublayer output, each [batch, sequence, hidden]."""
+    if _CORES_COMPILED and _can_use_cuda_accum_close(partial, update):
+        with _disable_current_modes():
+            return _cuda_accumulate(partial, update)
     return _accumulate(partial, update)
 
 
 def close_block(partial: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
     """Add the last sublayer output to the FP32 block and round to the storage dtype."""
+    if _CORES_COMPILED and partial.dtype == torch.float32 and _can_use_cuda_accum_close(partial, update):
+        with _disable_current_modes():
+            return _cuda_close_block(partial, update)
     return _close(partial, update)
 
 
@@ -586,6 +671,16 @@ class ResidualQuery(nn.Module):
         if norms is None:
             return residual_mix(state, self.weight, normalize_values=self.normalize_values)
         weights = tuple(norm.weight for norm in norms)
+        sources = (*state.blocks, state.partial)
+        if _CORES_COMPILED and _can_use_cuda_attnres(sources, self.weight, weights):
+            with _disable_current_modes():
+                return _cuda_attnres(
+                    sources,
+                    self.weight,
+                    normalize_values=self.normalize_values,
+                    norm_weights=weights,
+                    eps=norms[0].eps,
+                )
         return _mix_normalize(state.blocks, state.partial, self.weight, self.normalize_values, weights, norms[0].eps)
 
 
@@ -633,6 +728,30 @@ class MessageController(nn.Module):
         """
         return _control(destination, message, self.down_weight, self.gain_weight, self.forget_weight)
 
+    def forward_normalized(self, destination: torch.Tensor, message: torch.Tensor, norm: nn.RMSNorm) -> torch.Tensor:
+        """Apply message control fused with RMSNorm to avoid FP32 HBM round-trip."""
+        if _can_use_triton_mc(destination, message, self.down_weight, self.gain_weight, self.forget_weight, norm.weight):
+            return _triton_control_normalize(
+                destination, message, self.down_weight, self.gain_weight, self.forget_weight, norm.weight, norm.eps
+            )
+        return _control_normalize(
+            destination, message, self.down_weight, self.gain_weight, self.forget_weight, norm.weight, norm.eps
+        )
+
+
+def control_normalize_3way(
+    destination: torch.Tensor,
+    messages: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    controllers: tuple[MessageController, MessageController, MessageController],
+    norm: nn.RMSNorm,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Strike #4: 3-way fused Q/K/V MessageController + RMSNorm with graceful fallback."""
+    if _can_use_triton_mc_3way(destination, messages, controllers, norm.weight):
+        return _triton_control_normalize_3way(destination, messages, controllers, norm.weight, norm.eps)
+    return tuple(
+        ctrl.forward_normalized(destination, msg, norm) for ctrl, msg in zip(controllers, messages)
+    )
+
 
 def capped_swiglu(
     gate_up: torch.Tensor,
@@ -669,6 +788,8 @@ class _CappedSwiGLU(torch.autograd.Function):
         """Return the activation [tokens, intermediate] of gate_up [tokens, 2 * intermediate]."""
         ctx.save_for_backward(gate_up, weights)
         ctx.caps = (gate_softcap, up_softcap)
+        if gate_up.is_cuda and gate_up.ndim == 2 and _ACTIVATION_COMPILED and _HAVE_TRITON:
+            return _one_pass_swiglu_forward(gate_up, weights, gate_softcap, up_softcap)
         return _swiglu(gate_up, weights, gate_softcap, up_softcap)
 
     @staticmethod
@@ -689,78 +810,10 @@ class _CappedSwiGLU(torch.autograd.Function):
         return grad_gate_up, grad_weights, None, None
 
 
-MoEOverrideValue: TypeAlias = bool | int | float | str | torch.dtype | None
-
-
-def _validate_moe_config(config: Inkling2TextConfig, moe_config: MoEConfig) -> None:
-    """Reject MoE configurations incompatible with Inkling2's layout, checkpointing, or FP32 router contract."""
-    if (
-        moe_config.dim != config.hidden_size
-        or moe_config.moe_inter_dim != config.intermediate_size
-        or moe_config.n_routed_experts != config.n_routed_experts
-        or moe_config.n_activated_experts != config.num_experts_per_tok
-    ):
-        raise ValueError(
-            "Inkling2 MoEConfig dimensions must match text_config "
-            f"(dim={config.hidden_size}, moe_inter_dim={config.intermediate_size}, "
-            f"n_routed_experts={config.n_routed_experts}, n_activated_experts={config.num_experts_per_tok})"
-        )
-    if (
-        moe_config.n_shared_experts != 0
-        or moe_config.router_bias
-        or moe_config.expert_bias
-        or moe_config.moe_latent_size is not None
-        or moe_config.layer_configs is not None
-    ):
-        raise ValueError(
-            "Inkling2 MoE does not support shared experts, router/expert biases, latent projections, "
-            "or per-layer MoE configs"
-        )
-    if moe_config.dtype not in (torch.float32, torch.bfloat16) or moe_config.gate_dtype != torch.float32:
-        raise ValueError("Inkling2 MoE requires float32/bfloat16 compute dtype and float32 gate_dtype")
-    if (
-        moe_config.expert_activation != MoEConfig.expert_activation
-        or moe_config.activation_alpha != MoEConfig.activation_alpha
-        or moe_config.activation_limit != MoEConfig.activation_limit
-        or moe_config.swiglu_limit != MoEConfig.swiglu_limit
-        or moe_config.swiglu_clamp_after_activation != MoEConfig.swiglu_clamp_after_activation
-        or moe_config.shared_expert_gate != MoEConfig.shared_expert_gate
-        or moe_config.shared_expert_inter_dim != MoEConfig.shared_expert_inter_dim
-        or moe_config.shared_expert_activation != MoEConfig.shared_expert_activation
-        or moe_config.inter_dim != config.intermediate_size
-        or moe_config.force_e_score_correction_bias != config.use_gate_bias
-        or not moe_config.router_weights_fp32
-    ):
-        raise ValueError(
-            "Inkling2 experts always run the model's capped SwiGLU with FP32 routing weights, no shared "
-            "experts, inter_dim=intermediate_size and the gate bias of use_gate_bias; leave "
-            "expert_activation, activation_alpha, activation_limit, swiglu_limit, "
-            "swiglu_clamp_after_activation, shared_expert_*, inter_dim, force_e_score_correction_bias and "
-            "router_weights_fp32 at those values"
-        )
-
-
 class Inkling2MoE(MoE):
     """Common Gate/GroupedExperts with Inkling2's activation callable."""
 
-    @staticmethod
-    def default_moe_config(
-        config: Inkling2TextConfig,
-        *,
-        dtype: torch.dtype,
-        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
-    ) -> MoEConfig:
-        """Build Inkling2's default MoE configuration with optional field overrides.
-
-        Args:
-            config: Inkling2 text configuration supplying expert dimensions and router defaults.
-            dtype: Compute dtype for expert parameters (``torch.float32`` or ``torch.bfloat16``).
-            moe_overrides: Optional ``MoEConfig`` field overrides merged on top of Inkling2's
-                defaults (for example ``{"enable_routing_replay": True}``).
-
-        Returns:
-            A validated ``MoEConfig`` matching Inkling2's structural and precision contracts.
-        """
+    def __init__(self, config: Inkling2TextConfig, backend: BackendConfig, *, dtype: torch.dtype) -> None:
         moe_config = MoEConfig(
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
@@ -782,23 +835,8 @@ class Inkling2MoE(MoE):
             force_e_score_correction_bias=config.use_gate_bias,
             apply_router_weight_after_down=False,
         )
-        if moe_overrides:
-            moe_config = replace(moe_config, **moe_overrides)
-        _validate_moe_config(config, moe_config)
-        return moe_config
-
-    def __init__(
-        self,
-        config: Inkling2TextConfig,
-        backend: BackendConfig,
-        *,
-        dtype: torch.dtype,
-        moe_config: MoEConfig | None = None,
-    ) -> None:
-        resolved_moe_config = self.default_moe_config(config, dtype=dtype) if moe_config is None else moe_config
-        _validate_moe_config(config, resolved_moe_config)
-        super().__init__(resolved_moe_config, backend)
-        self.moe_config = resolved_moe_config
+        super().__init__(moe_config, backend)
+        self.moe_config = moe_config
         activation = partial(
             capped_swiglu,
             gate_softcap=config.mlp_gate_softcap,
@@ -806,39 +844,10 @@ class Inkling2MoE(MoE):
         )
         # The shared factory uses different activation hooks for HybridEP and
         # ordinary grouped experts (including the world-size-one fallback).
-        if isinstance(self.experts, GroupedExpertsDeepEP):
+        if isinstance(self.experts, (GroupedExpertsDeepEP, GroupedExpertsTE)):
             self.experts.expert_activation = activation
         else:
             cast(GroupedExperts, self.experts).expert_activation_grouped = activation
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
-        cp_mesh: DeviceMesh | None = None,
-        *,
-        visit: int = 0,
-    ) -> torch.Tensor:
-        """Route tokens through Inkling2's experts for the given loop visit.
-
-        Args:
-            x: Tensor of shape [..., hidden], with arbitrary leading dimensions.
-            padding_mask: Optional boolean tensor matching ``x.shape[:-1]`` where true
-                entries mark padded positions.
-            cp_mesh: Optional context-parallel mesh used by the router.
-            visit: Zero-based run index of this layer in the current forward pass (loop
-                pass index for a core layer). Stored on ``self.gate.router_replay`` inside
-                this call so submodule activation checkpointing repeats the assignment on
-                backward recomputation.
-
-        Returns:
-            Tensor of shape [..., hidden] with the same shape and dtype as ``x``.
-        """
-        if isinstance(self.gate, Gate) and self.gate.router_replay is not None:
-            # Bound to the MoE call so submodule checkpointing (wrapping layer.mlp)
-            # as well as whole-layer checkpointing sees the same visit on recompute.
-            self.gate.router_replay.visit = visit
-        return super().forward(x, padding_mask=padding_mask, cp_mesh=cp_mesh)
 
 
 class Inkling2LMHead(LMHead):
@@ -988,6 +997,9 @@ class L2Clip(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, heads, head_dim], in x's dtype.
         """
+        if _CORES_COMPILED and _can_use_cuda_l2clip(x, self.scale, tau):
+            with _disable_current_modes():
+                return _cuda_l2clip(x, self.scale, self.threshold, tau)
         if self.scale is None:
             return _clip(x, self.threshold, tau)
         return _scaled_clip(x, self.scale, self.threshold, tau)

@@ -17,8 +17,14 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import os
 
 import torch
+
+try:
+    from transformer_engine.pytorch.cpp_extensions import general_gemm as _te_general_gemm
+except ImportError:
+    _te_general_gemm = None
 import torch.distributed as dist
 
 from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
@@ -139,27 +145,61 @@ def _losses_and_logit_gradients_core(
     """Compute the token losses and their gradients with respect to the logits in one pass.
 
     Args:
-        logits: FP32 tensor of shape [tokens, padded_vocab].
+        logits: FP32 or BF16 tensor of shape [tokens, padded_vocab].
         targets: Class indices of shape [tokens], below ``usable``.
         softcap: Positive tanh cap applied to the logits.
         usable: Number of leading columns that enter the softmax.
 
     Returns:
-        FP32 losses of shape [tokens] and FP32 gradients of shape [tokens, padded_vocab] for a
-        unit gradient of every token loss; columns past ``usable`` are zero.
+        FP32 losses of shape [tokens] and gradients (matching ``logits.dtype``) of shape
+        [tokens, padded_vocab] for a unit gradient of every token loss; columns past
+        ``usable`` are zero.
     """
     squashed = torch.tanh(logits / softcap)
     columns = torch.arange(logits.shape[-1], device=logits.device)
-    capped = torch.where(columns < usable, softcap * squashed, float("-inf"))
-    losses = torch.logsumexp(capped, dim=-1) - capped.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-    is_target = columns == targets.unsqueeze(-1)
-    return losses, (torch.softmax(capped, dim=-1) - is_target.float()) * (1 - squashed.square())
+    valid_col = columns < usable
+    capped = torch.where(valid_col, softcap * squashed, float("-inf"))
+    log_probs = torch.log_softmax(capped, dim=-1)
+    losses = -log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    probs = torch.where(valid_col, log_probs.exp(), 0.0)
+    probs.scatter_add_(-1, targets.unsqueeze(-1), torch.full_like(targets.unsqueeze(-1), -1.0, dtype=probs.dtype))
+    grad = probs * (1.0 - squashed.square())
+    return losses, grad
+
+
+def _losses_and_logit_gradients_bf16_core(
+    logits: torch.Tensor, targets: torch.Tensor, softcap: float, usable: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    losses, grad = _losses_and_logit_gradients_core(logits, targets, softcap, usable)
+    return losses, grad.to(torch.bfloat16)
+
+
+def _cuda_losses_and_logit_gradients_bf16(
+    logits: torch.Tensor, targets: torch.Tensor, softcap: float, usable: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from .cuda_kernels import get_sm100_kernels
+
+    mod = get_sm100_kernels() if (
+        logits.is_cuda
+        and logits.dtype == torch.float32
+        and logits.is_contiguous()
+        and (logits.shape[1] % 4) == 0
+        and targets.dtype == torch.int64
+        and targets.is_contiguous()
+    ) else None
+    if mod is not None:
+        losses = torch.empty(logits.shape[0], dtype=torch.float32, device=logits.device)
+        grad = torch.empty(logits.shape, dtype=torch.bfloat16, device=logits.device)
+        mod.softcap_ce_grad_bf16(logits, targets, losses, grad, float(softcap), int(usable))
+        return losses, grad
+    return _compiled_losses_and_logit_gradients_bf16(logits, targets, softcap, usable)
 
 
 # Compiled for static shapes first: a symbolic vocabulary width makes the generated kernels divide per element.
 _compiled_token_losses = torch.compile(_token_losses_core, fullgraph=True)
 _compiled_logit_gradients = torch.compile(_logit_gradients_core, fullgraph=True)
 _compiled_losses_and_logit_gradients = torch.compile(_losses_and_logit_gradients_core, fullgraph=True)
+_compiled_losses_and_logit_gradients_bf16 = torch.compile(_losses_and_logit_gradients_bf16_core, fullgraph=True)
 
 
 def _wide_head(weight: torch.Tensor) -> torch.Tensor:
@@ -186,6 +226,21 @@ def _tf32_products() -> Iterator[None]:
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+_MXFP8_F32_OUT_OK: bool | None = None
+
+
+def _mxfp8_scaled_mm_f32(a_q, b_q_t, a_sc, b_sc):
+    global _MXFP8_F32_OUT_OK
+    if _MXFP8_F32_OUT_OK is not False:
+        try:
+            out = torch._scaled_mm(a_q, b_q_t, scale_a=a_sc, scale_b=b_sc, out_dtype=torch.float32)
+            _MXFP8_F32_OUT_OK = True
+            return out
+        except Exception:
+            _MXFP8_F32_OUT_OK = False
+    return torch._scaled_mm(a_q, b_q_t, scale_a=a_sc, scale_b=b_sc, out_dtype=torch.bfloat16).float()
 
 
 class _ChunkedSoftcappedCrossEntropy(torch.autograd.Function):
@@ -222,27 +277,87 @@ class _ChunkedSoftcappedCrossEntropy(torch.autograd.Function):
             FP32 losses of shape [tokens]. The inputs are not mutated.
         """
         token_losses = _compiled_token_losses if hidden.is_cuda else _token_losses_core
-        losses_and_gradients = (
-            _compiled_losses_and_logit_gradients if hidden.is_cuda else _losses_and_logit_gradients_core
-        )
         need_hidden, need_weight = ctx.needs_input_grad[:2]
-        wide_weight = _wide_head(weight)
+        use_bf16_mm = weight.dtype == torch.bfloat16 and hidden.is_cuda
+        chunk_override = int(os.environ.get("INKLING2_LOSS_CHUNK_TOKENS", "0") or "0")
+        eff_chunk = chunk_override if chunk_override > 0 else chunk_tokens
+        mxfp8_mode = os.environ.get("INKLING2_LM_HEAD_MXFP8", "0").strip().lower()
+        use_mxfp8_dgrad = False
+        use_mxfp8_fwd = False
+        use_mxfp8_wgrad = False
+        if use_bf16_mm:
+            losses_and_gradients = _cuda_losses_and_logit_gradients_bf16
+            align = 32 if mxfp8_mode in ("1", "bwd", "dgrad", "fwd", "all") else _VOCAB_ALIGNMENT
+            pad_rows = -weight.shape[0] % align
+            mm_weight = torch.nn.functional.pad(weight, (0, 0, 0, pad_rows)) if pad_rows else weight
+            if mxfp8_mode in ("1", "bwd", "dgrad", "fwd", "all") and (mm_weight.shape[1] % 32) == 0 and (mm_weight.shape[0] % 32) == 0:
+                from .sm100_mxfp8 import get_sm100_mxfp8_ext, quantize_2d_mxfp8, quantize_2d_transpose_mxfp8
+                if get_sm100_mxfp8_ext() is not None:
+                    use_mxfp8_dgrad = (mxfp8_mode in ("1", "bwd", "dgrad", "all"))
+                    use_mxfp8_fwd = (mxfp8_mode in ("fwd", "all"))
+                    use_mxfp8_wgrad = (mxfp8_mode in ("1", "bwd", "all"))
+        else:
+            losses_and_gradients = (
+                _compiled_losses_and_logit_gradients if hidden.is_cuda else _losses_and_logit_gradients_core
+            )
+            mm_weight = _wide_head(weight)
         losses = torch.empty(hidden.shape[0], dtype=torch.float32, device=hidden.device)
         grad_hidden = torch.empty(hidden.shape, dtype=torch.float32, device=hidden.device) if need_hidden else None
-        grad_weight = torch.zeros_like(wide_weight) if need_weight else None
+        grad_weight = torch.zeros(mm_weight.shape, dtype=torch.float32, device=hidden.device) if need_weight else None
+
+        w_q_row = w_sc_row = w_q_col = w_sc_col = None
+        if use_mxfp8_fwd:
+            w_q_row, w_sc_row = quantize_2d_mxfp8(mm_weight)
+        if use_mxfp8_dgrad and grad_hidden is not None:
+            w_q_col, w_sc_col = quantize_2d_transpose_mxfp8(mm_weight)
+
         with _tf32_products():
-            for start in range(0, hidden.shape[0], chunk_tokens):
-                rows = slice(start, start + chunk_tokens)
-                wide_hidden = hidden[rows].float()
-                logits = wide_hidden @ wide_weight.T
+            for start in range(0, hidden.shape[0], eff_chunk):
+                rows = slice(start, start + eff_chunk)
+                if use_bf16_mm:
+                    h_chunk = hidden[rows].to(torch.bfloat16)
+                    if use_mxfp8_fwd and (h_chunk.shape[0] % 32) == 0:
+                        h_q, h_sc = quantize_2d_mxfp8(h_chunk)
+                        logits = _mxfp8_scaled_mm_f32(h_q, w_q_row.T, h_sc, w_sc_row)
+                        del h_q, h_sc
+                    else:
+                        logits = torch.mm(h_chunk, mm_weight.T, out_dtype=torch.float32)
+                else:
+                    h_chunk = hidden[rows].float()
+                    logits = h_chunk @ mm_weight.T
                 if grad_hidden is None and grad_weight is None:
                     losses[rows] = token_losses(logits, targets[rows], softcap, weight.shape[0])
+                    del logits
                     continue
                 losses[rows], grad_logits = losses_and_gradients(logits, targets[rows], softcap, weight.shape[0])
-                if grad_hidden is not None:
-                    grad_hidden[rows] = grad_logits @ wide_weight
-                if grad_weight is not None:
-                    grad_weight.addmm_(grad_logits.T, wide_hidden)
+                del logits
+                if use_bf16_mm:
+                    if grad_hidden is not None:
+                        if use_mxfp8_dgrad and (grad_logits.shape[0] % 32) == 0:
+                            gl_q, gl_sc = quantize_2d_mxfp8(grad_logits)
+                            grad_hidden[rows] = _mxfp8_scaled_mm_f32(gl_q, w_q_col.T, gl_sc, w_sc_col)
+                            del gl_q, gl_sc
+                        else:
+                            grad_hidden[rows] = torch.mm(grad_logits, mm_weight, out_dtype=torch.float32)
+                    if grad_weight is not None:
+                        if use_mxfp8_wgrad and (grad_logits.shape[0] % 32) == 0:
+                            gl_qt, gl_sct = quantize_2d_transpose_mxfp8(grad_logits)
+                            h_qt, h_sct = quantize_2d_transpose_mxfp8(h_chunk)
+                            grad_weight.add_(_mxfp8_scaled_mm_f32(gl_qt, h_qt.T, gl_sct, h_sct))
+                            del gl_qt, gl_sct, h_qt, h_sct
+                        elif _te_general_gemm is not None:
+                            _te_general_gemm(
+                                h_chunk, grad_logits, out=grad_weight, out_dtype=torch.float32, layout="NT", accumulate=True
+                            )
+                        else:
+                            grad_weight.add_(torch.mm(grad_logits.T, h_chunk, out_dtype=torch.float32))
+                else:
+                    if grad_hidden is not None:
+                        grad_hidden[rows] = grad_logits @ mm_weight
+                    if grad_weight is not None:
+                        grad_weight.addmm_(grad_logits.T, h_chunk)
+                del grad_logits
+        del w_q_row, w_sc_row, w_q_col, w_sc_col
         ctx.save_for_backward(hidden, weight, targets)
         ctx.unit_gradients = (grad_hidden, grad_weight)
         ctx.softcap = softcap

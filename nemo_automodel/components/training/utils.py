@@ -365,7 +365,9 @@ def _clip_grad_norm_impl(
 
         if grad_norm_backend == "te" and not has_partial:
             local_gradients = [
-                (p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad).detach() for p in group_params
+                (p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad).detach()
+                for p in group_params
+                if not getattr(p, "_nemo_eplb_secondary_replica", False)
             ]
             local_norm = _local_te_l2_norm(local_gradients, target_device)
             # Reduce through the group helper so an EP-local expert group folds in the
@@ -383,6 +385,8 @@ def _clip_grad_norm_impl(
         if grad_norm_backend == "triton" and _use_fused_grad_norm(representative, norm_type):
             locals_ = []
             for p in group_params:
+                if getattr(p, "_nemo_eplb_secondary_replica", False):
+                    continue
                 g = p.grad
                 if isinstance(g, DTensor):
                     g = g.full_tensor() if has_partial else g.to_local()
@@ -409,6 +413,8 @@ def _clip_grad_norm_impl(
 
         local_max = torch.zeros((), dtype=torch.float64, device=target_device)
         for p in group_params:
+            if getattr(p, "_nemo_eplb_secondary_replica", False):
+                continue
             g = p.grad
             if isinstance(g, DTensor):
                 g = g.full_tensor() if has_partial else g.to_local()
@@ -426,6 +432,8 @@ def _clip_grad_norm_impl(
         scale = torch.where(torch.isfinite(local_max) & local_max.ne(0), local_max, torch.ones_like(local_max))
         local_val = torch.zeros((), dtype=torch.float64, device=target_device)
         for p in group_params:
+            if getattr(p, "_nemo_eplb_secondary_replica", False):
+                continue
             g = p.grad
             if isinstance(g, DTensor):
                 g = g.full_tensor() if has_partial else g.to_local()

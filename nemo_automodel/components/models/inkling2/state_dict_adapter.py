@@ -202,7 +202,7 @@ def _needs_layout_buffer(name: str, tensor: torch.Tensor) -> bool:
     return (
         isinstance(tensor, DTensor)
         and any(placement.is_shard(0) for placement in tensor.placements)
-        and (".attn.qkvr." in name or (name.endswith("query.weight") and tensor.shape[0] == 1))
+        and (".attn.qkvr." in name or ".attn.qrg." in name or (name.endswith("query.weight") and tensor.shape[0] == 1))
     )
 
 
@@ -221,7 +221,7 @@ class _FloatingLayout:
 
 _PEFT_KEY = re.compile(
     r"base_model\.model\.layers\.(\d+)\.(?:"
-    r"attn\.(?:qkvr|wo_ud)\.lora_[AB]\.weight|"
+    r"attn\.(?:qkvr|qrg|k_proj|v_proj|wo_ud)\.lora_[AB]\.weight|"
     r"mlp\.experts\.lora_(?:gate_and_up|down)_[AB])"
 )
 _EXPERT_KEY = re.compile(r"layers\.(\d+)\.mlp\.experts\.(?:gate_and_up_projs|down_projs)")
@@ -240,16 +240,26 @@ class Inkling2StateDictAdapter(StateDictAdapter):
     # Direct aliases plus per-tensor staging avoid a full model copy.
     _supports_low_memory_dcp_load = True
 
-    def __init__(self, config: Inkling2TextConfig | Inkling2Config) -> None:
+    def __init__(
+        self,
+        config: Inkling2TextConfig | Inkling2Config,
+        *,
+        experts_are_copies: bool = False,
+        qkvr_row_align: int = 8,
+        split_kv_layers: frozenset[int] = frozenset(),
+    ) -> None:
         self.multimodal = isinstance(config, Inkling2Config)
         config = config.text_config if isinstance(config, Inkling2Config) else config
         self.config = config
         self.source_quantized = config.quantization_config is not None
+        self.experts_are_copies = experts_are_copies
+        self.qkvr_row_align = qkvr_row_align
+        self.split_kv_layers = frozenset(split_kv_layers)
         self.nvfp4_layer_count = (
             0 if config.quantization_config is None else config.quantization_config["nvfp4_layer_count"]
         )
         # Staging allocated by to_hf(for_checkpoint_load=True) and completed by the following from_hf.
-        self._pending: list[tuple[frozenset[str], _QuantizedProjection | _FloatingLayout]] = []
+        self._pending: list[tuple[frozenset[str], _QuantizedProjection | _FloatingLayout, str | None, torch.Tensor | None]] = []
         self._view_loaded_native_keys: set[str] = set()
 
     def _split_sizes(self, layer: int) -> tuple[int, ...]:
@@ -259,6 +269,13 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         kv = cfg.swa_num_key_value_heads if local else cfg.num_key_value_heads
         d = cfg.swa_head_dim if local else cfg.head_dim
         return q * d, kv * d, kv * d, q * cfg.d_rel, q * d, q
+
+    def _qrg_split_sizes(self, layer: int) -> tuple[int, ...]:
+        cfg = self.config
+        local = layer in cfg.local_layer_ids
+        q = cfg.swa_num_attention_heads if local else cfg.num_attention_heads
+        d = cfg.swa_head_dim if local else cfg.head_dim
+        return q * d, q * cfg.d_rel, q * d, q
 
     def get_hf_state_dict_keys(self, state_dict: dict[str, torch.Tensor]) -> list[str]:
         """List released base keys without treating newly injected LoRA rows as base weights.
@@ -361,6 +378,21 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             parts = tensor[: sum(sizes)].split(sizes, dim=0)
             names = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
             return [(prefix + f"attn.{name}.{leaf}", value) for name, value in zip(names, parts)]
+        if suffix.startswith("attn.qrg."):
+            leaf = suffix.rsplit(".", 1)[1]
+            sizes = self._qrg_split_sizes(layer)
+            if for_checkpoint_load and tensor.shape[0] > sum(sizes):
+                with torch.no_grad():
+                    tensor[sum(sizes) :].zero_()
+            parts = tensor[: sum(sizes)].split(sizes, dim=0)
+            names = ("wq_du", "wr_du", "gate_attn", "attn_sink_proj")
+            return [(prefix + f"attn.{name}.{leaf}", value) for name, value in zip(names, parts)]
+        if suffix.startswith("attn.k_proj."):
+            leaf = suffix.rsplit(".", 1)[1]
+            return [(prefix + f"attn.wk_dv.{leaf}", tensor)]
+        if suffix.startswith("attn.v_proj."):
+            leaf = suffix.rsplit(".", 1)[1]
+            return [(prefix + f"attn.wv_dv.{leaf}", tensor)]
         match = re.fullmatch(r"attn_norms\.(\d+)\.weight", suffix)
         if match:
             names = (
@@ -449,7 +481,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
         placements = tuple(Replicate() if p.is_shard(0) else p for p in tensor.placements)
         buffer = dtensor_empty(tensor.shape, device_mesh=tensor.device_mesh, placements=placements, dtype=tensor.dtype)
         targets = dict(self.convert_single_tensor_to_hf(name, buffer, for_checkpoint_load=True))
-        self._pending.append((frozenset(targets), _FloatingLayout(tensor, buffer)))
+        self._pending.append((frozenset(targets), _FloatingLayout(tensor, buffer), None, None))
         self._view_loaded_native_keys.add(name)
         return targets
 
@@ -475,8 +507,15 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             amax = _expert_amax_storage(destination)
             denominator = torch.empty(1, dtype=torch.float32, device=_local(destination).device)
             targets.update({key + "_amax": amax, key + "_outer_scale_denominator": denominator})
-        self._pending.append((frozenset(targets), _QuantizedProjection(destination, packed, scale, amax, denominator)))
-        self._view_loaded_native_keys.add(name)
+        if self.experts_are_copies:
+            self._pending.append(
+                (frozenset(targets), _QuantizedProjection(destination, packed, scale, amax, denominator), name, tensor)
+            )
+        else:
+            self._pending.append(
+                (frozenset(targets), _QuantizedProjection(destination, packed, scale, amax, denominator), None, None)
+            )
+            self._view_loaded_native_keys.add(name)
         return targets
 
     @property
@@ -518,13 +557,16 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                     raise ValueError(f"Inkling2 adapter layer is out of range: {key}")
             return dict(hf_state_dict)
         staged: set[str] = set()
-        for keys, conversion in self._pending:
+        output: dict[str, torch.Tensor] = {}
+        for keys, conversion, return_key, return_tensor in self._pending:
             # Only staging that DCP filled in this load is completed; leftovers from an aborted load are dropped.
             if keys <= hf_state_dict.keys():
                 conversion.finish()
+                if return_key is not None and return_tensor is not None:
+                    output[return_key] = return_tensor
                 staged |= keys
         self._pending = []
-        output, fused, consumed = {}, {}, set(staged)
+        fused, fused_qrg, consumed = {}, {}, set(staged)
         roots = {
             "embed.weight": "embed_tokens.weight",
             "embed_norm.weight": "embed_norm.weight",
@@ -534,6 +576,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             "middle_cycle_cross_pass_kv_queries": "message_kv_queries.weight",
         }
         projections = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
+        qrg_projections = ("wq_du", "wr_du", "gate_attn", "attn_sink_proj")
         for key, value in hf_state_dict.items():
             if key in staged:
                 continue
@@ -558,7 +601,15 @@ class Inkling2StateDictAdapter(StateDictAdapter):
                 if sub := re.fullmatch(
                     r"attn\.(wq_du|wk_dv|wv_dv|wr_du|gate_attn|attn_sink_proj)\.(weight|bias)", leaf
                 ):
-                    fused.setdefault(prefix + "attn.qkvr." + sub[2], {})[projections.index(sub[1])] = value
+                    if layer in self.split_kv_layers:
+                        if sub[1] == "wk_dv":
+                            output[prefix + "attn.k_proj." + sub[2]] = value
+                        elif sub[1] == "wv_dv":
+                            output[prefix + "attn.v_proj." + sub[2]] = value
+                        else:
+                            fused_qrg.setdefault(prefix + "attn.qrg." + sub[2], {})[qrg_projections.index(sub[1])] = value
+                    else:
+                        fused.setdefault(prefix + "attn.qkvr." + sub[2], {})[projections.index(sub[1])] = value
                 elif sub := re.fullmatch(r"(attn_norm|[qkv]_input_norm)\.weight", leaf):
                     index = (
                         0 if sub[1] == "attn_norm" else ("q_input_norm", "k_input_norm", "v_input_norm").index(sub[1])
@@ -599,18 +650,19 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             else:
                 raise ValueError(f"Unknown Inkling2 checkpoint tensor: {key}")
             consumed.add(key)
-        for key, parts in fused.items():
-            if set(parts) != set(range(6)):
-                raise ValueError(f"Incomplete fused attention projection: {key}")
-            if any(is_dtensor(piece) for piece in parts.values()):
-                # DTensor pieces are to_hf load views that alias the fused destination; DCP already filled it.
-                if not all(is_dtensor(piece) for piece in parts.values()):
-                    raise ValueError(f"Mixed local and distributed fused projection pieces: {key}")
-                self._view_loaded_native_keys.add(key)
-                continue
-            value = torch.cat([parts[i] for i in range(6)], dim=0)
-            pad = -value.shape[0] % 8
-            output[key] = torch.cat((value, value.new_zeros((pad, *value.shape[1:]))), dim=0) if pad else value
+        for expected_n, bucket in ((6, fused), (4, fused_qrg)):
+            for key, parts in bucket.items():
+                if set(parts) != set(range(expected_n)):
+                    raise ValueError(f"Incomplete fused attention projection: {key}")
+                if any(is_dtensor(piece) for piece in parts.values()):
+                    # DTensor pieces are to_hf load views that alias the fused destination; DCP already filled it.
+                    if not all(is_dtensor(piece) for piece in parts.values()):
+                        raise ValueError(f"Mixed local and distributed fused projection pieces: {key}")
+                    self._view_loaded_native_keys.add(key)
+                    continue
+                value = torch.cat([parts[i] for i in range(expected_n)], dim=0)
+                pad = -value.shape[0] % self.qkvr_row_align
+                output[key] = torch.cat((value, value.new_zeros((pad, *value.shape[1:]))), dim=0) if pad else value
         unused = set(hf_state_dict) - consumed
         if unused:
             raise ValueError(f"Orphaned quantization metadata: {sorted(unused)}")

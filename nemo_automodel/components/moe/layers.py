@@ -569,6 +569,49 @@ class Gate(nn.Module):
         """
         original_dtype = x.dtype
 
+        corr_bias = self._local_score_correction_bias()
+        from nemo_automodel.components.moe.sm100_router import (
+            can_use_sm100_fused_router,
+            sm100_fused_sigmoid_topk8_router,
+        )
+
+        if can_use_sm100_fused_router(
+            x=x,
+            weight=self.weight,
+            bias=self.bias,
+            corr_bias=corr_bias,
+            score_func=self.score_func,
+            n_experts=self.n_experts,
+            topk=self.topk,
+            n_groups=self.n_groups,
+            aux_loss_coeff=self.aux_loss_coeff,
+            router_replay=self.router_replay,
+            use_routing_core=self.use_routing_core,
+            gate_precision=self.gate_precision,
+            router_weight_uses_score_correction_bias=self.router_weight_uses_score_correction_bias,
+        ):
+            weights, indices = sm100_fused_sigmoid_topk8_router(
+                x,
+                self.weight,
+                corr_bias,
+                route_scale=self.route_scale,
+                norm_topk_prob=self.norm_topk_prob,
+            )
+            if not self.router_weights_fp32:
+                weights = weights.to(dtype=original_dtype)
+            if self.bias_update_factor > 0 or self._track_load_balance:
+                expert_load = self._compute_expert_load(indices, token_mask)
+                if self._track_load_balance:
+                    self._last_expert_load = expert_load.detach()
+                if self.bias_update_factor > 0 and self.training:
+                    if self._cumulative_expert_load is None:
+                        self._cumulative_expert_load = expert_load.detach()
+                    else:
+                        self._cumulative_expert_load = self._cumulative_expert_load + expert_load.detach()
+            if self.router_weights_fp32:
+                return weights.float(), indices, None
+            return weights.type_as(x), indices, None
+
         if self.gate_precision is not None:
             x_compute = x.to(dtype=self.gate_precision)
             weight = self.weight.to(dtype=self.gate_precision)
@@ -782,53 +825,6 @@ def _shared_expert_stream(device: torch.device) -> torch.cuda.Stream:
     return stream
 
 
-class _SharedExpertStreamFork(torch.autograd.Function):
-    """Identity on the shared-expert input that orders the side stream against the main stream in both passes.
-
-    Forward (main stream): the side stream waits for main before it reads ``x``. Backward (main stream): main
-    waits for everything the side stream has queued, not only for the kernel that produced ``grad_x``. The
-    shared experts' weight-gradient accumulation also runs on the side stream, and FSDP reduce-scatters and
-    reshards those parameters on the main stream's schedule after this point, so a per-edge event is not
-    enough.
-    """
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, side_stream: torch.cuda.Stream) -> torch.Tensor:
-        ctx.main_stream = torch.cuda.current_stream()
-        ctx.side_stream = side_stream
-        side_stream.wait_stream(ctx.main_stream)
-        x.record_stream(side_stream)
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad_x: torch.Tensor) -> tuple[torch.Tensor, None]:
-        ctx.main_stream.wait_stream(ctx.side_stream)
-        grad_x.record_stream(ctx.main_stream)
-        return grad_x, None
-
-
-class _SharedExpertStreamJoin(torch.autograd.Function):
-    """Identity on the shared-expert output that joins the side stream back into the main stream in both passes.
-
-    Forward (main stream): main waits for the side stream before it reads ``z``. Backward (main stream): the side
-    stream waits for main before the shared-expert backward consumes ``grad_z``.
-    """
-
-    @staticmethod
-    def forward(ctx, z: torch.Tensor, side_stream: torch.cuda.Stream) -> torch.Tensor:
-        ctx.main_stream = torch.cuda.current_stream()
-        ctx.side_stream = side_stream
-        ctx.main_stream.wait_stream(side_stream)
-        z.record_stream(ctx.main_stream)
-        return z.view_as(z)
-
-    @staticmethod
-    def backward(ctx, grad_z: torch.Tensor) -> tuple[torch.Tensor, None]:
-        ctx.side_stream.wait_stream(ctx.main_stream)
-        grad_z.record_stream(ctx.side_stream)
-        return grad_z, None
-
-
 class MoE(nn.Module):
     """
     Mixture-of-Experts (MoE) module.
@@ -1015,7 +1011,7 @@ class MoE(nn.Module):
             # Routed experts on the main stream.
             y = self.experts(x_latent, token_mask, weights, indices)
             if shared_stream is not None:
-                z = self._join_shared_experts(z, shared_stream)
+                self._join_shared_experts(z, shared_stream)
 
         if self.fc2_latent_proj is not None:
             # ``self.experts`` is its own FSDP unit; an ``output_dtype`` in the FSDP
@@ -1043,15 +1039,19 @@ class MoE(nn.Module):
         own ``forward`` (Kimi K3) reuse both helpers so the stream choreography lives in one place.
         """
         stream = _shared_expert_stream(x.device)
-        x_side = _SharedExpertStreamFork.apply(x, stream)
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            z = self._shared_expert_output(x_side)
+            z = self._shared_expert_output(x)
+        # ``x`` was allocated on the current stream; keep its block alive for the side stream.
+        x.record_stream(stream)
         return z, stream
 
     @staticmethod
-    def _join_shared_experts(z: torch.Tensor, stream: torch.cuda.Stream) -> torch.Tensor:
-        """Return the side-stream shared-expert output ``z`` joined into the current stream (both passes)."""
-        return _SharedExpertStreamJoin.apply(z, stream)
+    def _join_shared_experts(z: torch.Tensor, stream: torch.cuda.Stream) -> None:
+        """Make the current stream wait for the side-stream shared-expert output ``z``."""
+        current = torch.cuda.current_stream()
+        current.wait_stream(stream)
+        z.record_stream(current)
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         init_weights_fn = partial(_init_weights, buffer_device=buffer_device, init_std=init_std)

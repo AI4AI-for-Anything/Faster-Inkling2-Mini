@@ -42,7 +42,7 @@ if not HAVE_TRITON:  # pragma: no cover
     tl = MagicMock()
 
 # Tile (positions, channels) and warps of both kernels, measured on GB200.
-_LAUNCH = (16, 128, 4)
+_LAUNCH = (32, 128, 4)
 
 
 @triton.jit
@@ -178,6 +178,148 @@ def _backward_kernel(
     tl.store(DX + offset[:, None] + cols[None, :], grad_x, mask=cell_ok)
 
 
+
+@triton.jit
+def _load_x_row_w4(X, VALID, PREFIX, r, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C):  # pragma: no cover
+    is_own = r >= 0
+    rc = tl.maximum(r, 0)
+    xv = tl.load(X + x_base + rc.to(tl.int64) * x_stride_t + cols, mask=col_ok & is_own, other=0.0).to(tl.float32)
+    kv = tl.load(VALID + vp_base + rc, mask=is_own, other=0).to(tl.float32)
+    pv = tl.load(
+        PREFIX + p_base + tl.maximum(3 + r, 0).to(tl.int64) * C + cols,
+        mask=col_ok & (~is_own),
+        other=0.0,
+    ).to(tl.float32)
+    return tl.where(is_own, xv * kv, pv)
+
+
+@triton.jit
+def _load_g_row_w4(G, VALID, POS, r, out_base, vp_base, cols, col_ok, T, C, scale):  # pragma: no cover
+    ok = r < T
+    rc = tl.minimum(r, T - 1)
+    k = tl.load(VALID + vp_base + rc, mask=ok, other=0)
+    p = tl.load(POS + vp_base + rc, mask=ok, other=0)
+    gv = tl.load(G + out_base + rc.to(tl.int64) * C + cols, mask=col_ok & ok, other=0.0)
+    gv = (gv * k.to(gv.dtype)).to(tl.float32) * scale
+    return tl.where(ok, gv, 0.0), p, ok
+
+
+@triton.jit
+def _forward_kernel_w4(
+    X, VALID, POS, TAPS, PREFIX, OUT, T, C, x_stride_b, x_stride_t, scale, STEPS: tl.constexpr, W: tl.constexpr
+):  # pragma: no cover
+    """Single-load sliding-register forward kernel for WIDTH=4 static short convolution (supports strided X)."""
+    tile = tl.program_id(0)
+    col_blk = tl.program_id(1)
+    b = tl.program_id(2)
+    cols = col_blk * W + tl.arange(0, W)
+    col_ok = cols < C
+    t0 = tl.load(TAPS + cols * 4 + 0, mask=col_ok, other=0.0)
+    t1 = tl.load(TAPS + cols * 4 + 1, mask=col_ok, other=0.0)
+    t2 = tl.load(TAPS + cols * 4 + 2, mask=col_ok, other=0.0)
+    t3 = tl.load(TAPS + cols * 4 + 3, mask=col_ok, other=0.0)
+
+    r_start = tile * STEPS
+    r_end = tl.minimum(r_start + STEPS, T)
+    x_base = b.to(tl.int64) * x_stride_b
+    out_base = (b * T).to(tl.int64) * C
+    p_base = (b * 3).to(tl.int64) * C
+    vp_base = b * T
+
+    x_m3 = _load_x_row_w4(X, VALID, PREFIX, r_start - 3, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+    x_m2 = _load_x_row_w4(X, VALID, PREFIX, r_start - 2, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+    x_m1 = _load_x_row_w4(X, VALID, PREFIX, r_start - 1, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+
+    for r in range(r_start, r_end):
+        k_r = tl.load(VALID + vp_base + r)
+        pos_r = tl.load(POS + vp_base + r)
+        x_off = x_base + r.to(tl.int64) * x_stride_t + cols
+        o_off = out_base + r.to(tl.int64) * C + cols
+        x_0 = tl.load(X + x_off, mask=col_ok, other=0.0).to(tl.float32) * k_r.to(tl.float32)
+        acc = x_0 * (1.0 + t3)
+        acc = tl.where(pos_r >= 1, acc + x_m1 * t2, acc)
+        acc = tl.where(pos_r >= 2, acc + x_m2 * t1, acc)
+        acc = tl.where(pos_r >= 3, acc + x_m3 * t0, acc)
+        out = (acc * scale).to(OUT.dtype.element_ty) * k_r.to(OUT.dtype.element_ty)
+        tl.store(OUT + o_off, out, mask=col_ok)
+        x_m3 = x_m2
+        x_m2 = x_m1
+        x_m1 = x_0
+
+
+@triton.jit
+def _backward_kernel_w4(
+    G, X, VALID, POS, TAPS, PREFIX, DX, PART, T, C, x_stride_b, x_stride_t, TILES, scale, STEPS: tl.constexpr, W: tl.constexpr
+):  # pragma: no cover
+    """Single-load sliding-register backward kernel for WIDTH=4 static short convolution (supports strided X)."""
+    tile = tl.program_id(0)
+    col_blk = tl.program_id(1)
+    b = tl.program_id(2)
+    cols = col_blk * W + tl.arange(0, W)
+    col_ok = cols < C
+    t0 = tl.load(TAPS + cols * 4 + 0, mask=col_ok, other=0.0)
+    t1 = tl.load(TAPS + cols * 4 + 1, mask=col_ok, other=0.0)
+    t2 = tl.load(TAPS + cols * 4 + 2, mask=col_ok, other=0.0)
+    t3 = tl.load(TAPS + cols * 4 + 3, mask=col_ok, other=0.0)
+
+    r_start = tile * STEPS
+    r_end = tl.minimum(r_start + STEPS, T)
+    x_base = b.to(tl.int64) * x_stride_b
+    out_base = (b * T).to(tl.int64) * C
+    p_base = (b * 3).to(tl.int64) * C
+    vp_base = b * T
+
+    x_m3 = _load_x_row_w4(X, VALID, PREFIX, r_start - 3, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+    x_m2 = _load_x_row_w4(X, VALID, PREFIX, r_start - 2, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+    x_m1 = _load_x_row_w4(X, VALID, PREFIX, r_start - 1, x_base, x_stride_t, p_base, vp_base, cols, col_ok, C)
+
+    g_0, p_0, ok_0 = _load_g_row_w4(G, VALID, POS, r_start, out_base, vp_base, cols, col_ok, T, C, scale)
+    g_p1, p_p1, ok_p1 = _load_g_row_w4(G, VALID, POS, r_start + 1, out_base, vp_base, cols, col_ok, T, C, scale)
+    g_p2, p_p2, ok_p2 = _load_g_row_w4(G, VALID, POS, r_start + 2, out_base, vp_base, cols, col_ok, T, C, scale)
+
+    dw0 = tl.zeros([W], tl.float32)
+    dw1 = tl.zeros([W], tl.float32)
+    dw2 = tl.zeros([W], tl.float32)
+    dw3 = tl.zeros([W], tl.float32)
+
+    for r in range(r_start, r_end):
+        g_p3, p_p3, ok_p3 = _load_g_row_w4(G, VALID, POS, r + 3, out_base, vp_base, cols, col_ok, T, C, scale)
+        k_r = tl.load(VALID + vp_base + r)
+        x_off = x_base + r.to(tl.int64) * x_stride_t + cols
+        o_off = out_base + r.to(tl.int64) * C + cols
+        x_0 = tl.load(X + x_off, mask=col_ok, other=0.0).to(tl.float32) * k_r.to(tl.float32)
+
+        dw3 += g_0 * x_0
+        dw2 = tl.where(p_0 >= 1, dw2 + g_0 * x_m1, dw2)
+        dw1 = tl.where(p_0 >= 2, dw1 + g_0 * x_m2, dw1)
+        dw0 = tl.where(p_0 >= 3, dw0 + g_0 * x_m3, dw0)
+
+        dx = g_0 * (1.0 + t3)
+        dx = tl.where(ok_p1 & (p_p1 >= 1), dx + g_p1 * t2, dx)
+        dx = tl.where(ok_p2 & (p_p2 >= 2), dx + g_p2 * t1, dx)
+        dx = tl.where(ok_p3 & (p_p3 >= 3), dx + g_p3 * t0, dx)
+        tl.store(DX + o_off, dx.to(DX.dtype.element_ty) * k_r.to(DX.dtype.element_ty), mask=col_ok)
+
+        x_m3 = x_m2
+        x_m2 = x_m1
+        x_m1 = x_0
+        g_0 = g_p1
+        p_0 = p_p1
+        ok_0 = ok_p1
+        g_p1 = g_p2
+        p_p1 = p_p2
+        ok_p1 = ok_p2
+        g_p2 = g_p3
+        p_p2 = p_p3
+        ok_p2 = ok_p3
+
+    part = ((b * TILES + tile) * 4).to(tl.int64) * C
+    tl.store(PART + part + 0 * C + cols, dw0, mask=col_ok)
+    tl.store(PART + part + 1 * C + cols, dw1, mask=col_ok)
+    tl.store(PART + part + 2 * C + cols, dw2, mask=col_ok)
+    tl.store(PART + part + 3 * C + cols, dw3, mask=col_ok)
+
+
 class _StaticConvolution(torch.autograd.Function):
     """Static short convolution with an explicit derivative; the saved tensors are the inputs."""
 
@@ -191,16 +333,27 @@ class _StaticConvolution(torch.autograd.Function):
         prefix: torch.Tensor,
         width: int,
     ) -> torch.Tensor:
-        x = x.contiguous()
-        valid = valid.contiguous()
-        positions = positions.to(torch.int64).contiguous()
-        prefix = prefix.contiguous()
+        use_w4 = width == 4 and prefix.shape[1] == 3 and x.dtype != torch.float32
+        if not (use_w4 and x.stride(-1) == 1):
+            x = x.contiguous()
+        valid = valid if valid.is_contiguous() else valid.contiguous()
+        positions = positions.to(torch.int64) if positions.dtype != torch.int64 else positions
+        if not positions.is_contiguous():
+            positions = positions.contiguous()
+        prefix = prefix if prefix.is_contiguous() else prefix.contiguous()
         taps = weight.float()[:, 0].contiguous()
         ctx.save_for_backward(x, valid, positions, weight, prefix)
         ctx.width = width
         batch, sequence, channels = x.shape
+        out = torch.empty((batch, sequence, channels), device=x.device, dtype=x.dtype)
+        if use_w4:
+            steps, block_w, warps = 64, 256, 4
+            _forward_kernel_w4[(triton.cdiv(sequence, steps), triton.cdiv(channels, block_w), batch)](
+                x, valid, positions, taps, prefix, out, sequence, channels, x.stride(0), x.stride(1), (width + 1) ** -0.5,
+                STEPS=steps, W=block_w, num_warps=warps,
+            )
+            return out
         block_r, block_w, warps = _LAUNCH
-        out = torch.empty_like(x)
         _forward_kernel[(triton.cdiv(sequence, block_r), triton.cdiv(channels, block_w), batch)](
             x,
             valid,
@@ -227,32 +380,41 @@ class _StaticConvolution(torch.autograd.Function):
         width = ctx.width
         halo = width - 1
         batch, sequence, channels = x.shape
-        block_r, block_w, warps = _LAUNCH
-        tiles = triton.cdiv(sequence, block_r)
         scale = (width + 1) ** -0.5
         taps = weight.float()[:, 0].contiguous()
-        grad = grad.contiguous()
-        grad_x = torch.empty_like(x)
-        # Every tile writes its share of the tap gradients; the shares are summed afterwards.
-        partial = torch.empty(batch * tiles, width, channels, dtype=torch.float32, device=x.device)
-        _backward_kernel[(tiles, triton.cdiv(channels, block_w), batch)](
-            grad,
-            x,
-            valid,
-            positions,
-            taps,
-            prefix,
-            grad_x,
-            partial,
-            sequence,
-            channels,
-            tiles,
-            scale,
-            WIDTH=width,
-            R=block_r,
-            W=block_w,
-            num_warps=warps,
-        )
+        grad = grad if grad.is_contiguous() else grad.contiguous()
+        grad_x = torch.empty((batch, sequence, channels), device=x.device, dtype=x.dtype)
+        if width == 4 and prefix.shape[1] == 3 and x.dtype != torch.float32:
+            steps, block_w, warps = 64, 256, 4
+            tiles = triton.cdiv(sequence, steps)
+            partial = torch.empty(batch * tiles, 4, channels, dtype=torch.float32, device=x.device)
+            _backward_kernel_w4[(tiles, triton.cdiv(channels, block_w), batch)](
+                grad, x, valid, positions, taps, prefix, grad_x, partial,
+                sequence, channels, x.stride(0), x.stride(1), tiles, scale, STEPS=steps, W=block_w, num_warps=warps,
+            )
+        else:
+            block_r, block_w, warps = _LAUNCH
+            tiles = triton.cdiv(sequence, block_r)
+            # Every tile writes its share of the tap gradients; the shares are summed afterwards.
+            partial = torch.empty(batch * tiles, width, channels, dtype=torch.float32, device=x.device)
+            _backward_kernel[(tiles, triton.cdiv(channels, block_w), batch)](
+                grad,
+                x,
+                valid,
+                positions,
+                taps,
+                prefix,
+                grad_x,
+                partial,
+                sequence,
+                channels,
+                tiles,
+                scale,
+                WIDTH=width,
+                R=block_r,
+                W=block_w,
+                num_warps=warps,
+            )
         grad_weight = partial.sum(0).t().unsqueeze(1).to(weight.dtype)
         grad_prefix = None
         if ctx.needs_input_grad[4]:

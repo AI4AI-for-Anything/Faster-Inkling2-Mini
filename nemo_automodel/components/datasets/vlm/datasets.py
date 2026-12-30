@@ -1491,9 +1491,17 @@ def _media_token_mismatch(input_ids, result, processor) -> str | None:
 
     image_grid = result.get("image_grid_thw")
     if image_grid is not None and image_token_id is not None:
-        image_merge_size = getattr(getattr(processor, "image_processor", None), "merge_size", 2)
-        expected = _grid_media_token_count(image_grid, image_merge_size)
-        actual = int((input_ids == image_token_id).sum().item())
+        mm_token_type_ids = result.get("mm_token_type_ids")
+        if mm_token_type_ids is not None and getattr(processor, "image_processor", None) is None:
+            # Processors like Inkling2 emit post-merge [images, 3] grids where
+            # prod(grid) equals the number of image-body tokens marked by mm_token_type_ids,
+            # while image_token_id also appears on the content-image header token.
+            expected = _grid_media_token_count(image_grid, 1)
+            actual = int((torch.as_tensor(mm_token_type_ids) == 1).sum().item())
+        else:
+            image_merge_size = getattr(getattr(processor, "image_processor", None), "merge_size", 2)
+            expected = _grid_media_token_count(image_grid, image_merge_size)
+            actual = int((input_ids == image_token_id).sum().item())
         if actual != expected:
             return f"image tokens={actual}, expected={expected}"
 

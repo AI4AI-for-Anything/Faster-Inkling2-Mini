@@ -25,6 +25,7 @@ query and the key index, and their gradient is written back the same way.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock
 
 import torch
@@ -48,7 +49,7 @@ if not HAVE_TRITON:  # pragma: no cover
     tl = MagicMock()
 
 # Launch shapes (query block, key block, warps, stages), measured on GB200 at head_dim 128.
-_LAUNCH = {"forward": (64, 64, 4, 2), "query": (64, 32, 4, 3), "key": (128, 128, 8, 1)}
+_LAUNCH = {"forward": (64, 64, 4, 2), "query": (64, 32, 4, 3), "key": (64, 128, 8, 2)}
 # FP32 inputs (reference checks) need twice the shared memory per tile.
 _LAUNCH_FP32 = (32, 32, 4, 1)
 # Query heads per program of the kernel that prepares the output gradient.
@@ -769,6 +770,7 @@ def _layout_ranges(
 
 
 attention_replay: RecomputeReplay[tuple[torch.Tensor, torch.Tensor]] = RecomputeReplay("Inkling2 attention")
+_ATTN_REPLAY_FWD_IDX: int = 0
 """Record/replay channel for a layer's attention output across the activation-checkpoint recomputation.
 
 ``Inkling2DecoderLayer.nemo_checkpoint_context_fn`` binds it around each checkpointed layer call when
@@ -799,6 +801,11 @@ class _RelativeAttention(torch.autograd.Function):
     ) -> torch.Tensor:
         bound = attention_replay.current()
         kept = bound[0].take() if bound is not None and bound[1] == "replay" else None
+        if kept is not None and hasattr(kept[0], "restore"):
+            from .async_offload import attn_prefetch_ahead
+
+            kept = (kept[0].restore(), kept[1])
+            attn_prefetch_ahead(int(os.environ.get("INKLING2_ATTN_REPLAY_PREFETCH", "2") or "2"))
         if kept is not None:
             out, lse = kept
             ctx.save_for_backward(q, k, v, profiles, sink, first, last, out, lse)
@@ -1005,6 +1012,1191 @@ def _aligned_profiles(relative: torch.Tensor, table: torch.Tensor, query_offset:
     return torch.bmm(by_residue.reshape(_ALIGN, batch * blocks * heads, features), shifted), shift
 
 
+
+
+_TMA_ALIGN = 128
+_TMA_MARGIN = 64
+_TMA_ALLOCATOR_SET = False
+
+
+def _ensure_tma_allocator() -> None:
+    if hasattr(triton, "set_allocator"):
+        triton.set_allocator(lambda size, align, stream: torch.empty(size, dtype=torch.int8, device="cuda"))
+
+
+class _StridedProfileBMM(torch.autograd.Function):
+    """Zero-copy strided bmm writing [M, ALIGN, PW] contiguous directly from [ALIGN, M, D_REL] @ [ALIGN, D_REL, PW]."""
+
+    @staticmethod
+    def forward(ctx: torch.autograd.function.FunctionCtx, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        align, m, _ = a.shape
+        pw = b.shape[2]
+        out_backing = torch.empty((m, align, pw), device=a.device, dtype=a.dtype)
+        torch.bmm(a, b, out=out_backing.transpose(0, 1))
+        ctx.save_for_backward(a, b)
+        return out_backing
+
+    @staticmethod
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        a, b = ctx.saved_tensors
+        go_v = grad_out.transpose(0, 1)
+        da = torch.bmm(go_v, b.transpose(1, 2))
+        db = torch.bmm(a.transpose(1, 2), go_v)
+        return da, db
+
+
+def _aligned_profiles_tma_raw(
+    relative: torch.Tensor,
+    table: torch.Tensor,
+    query_offset: int,
+    *,
+    return_parts: bool = False,
+):
+    """Build contiguous [B*H, G*128, PW] relative profiles without autograd graph (Strike #6A)."""
+    batch, sequence, heads, features = relative.shape
+    extent = table.shape[-1]
+    blocks = -(-sequence // _TMA_ALIGN)
+    padded = -(-extent // _TMA_MARGIN) * _TMA_MARGIN
+    shift = -(-(padded + _TMA_MARGIN - query_offset) // _TMA_MARGIN)
+    slack = shift * _TMA_MARGIN - (padded + _TMA_MARGIN - query_offset)
+    width = padded + _TMA_ALIGN + 2 * _TMA_MARGIN + (_TMA_MARGIN if slack else 0)
+    width = -(-width // 64) * 64
+    start = padded - extent + _TMA_MARGIN + slack + 1
+    flipped = F.pad(table.flip(-1), (_TMA_ALIGN - 1 + start, width - extent - start))
+    shifted = flipped.unfold(-1, width, 1).flip(1).transpose(0, 1).contiguous()
+    rel_pad = F.pad(relative, (0, 0, 0, 0, 0, blocks * _TMA_ALIGN - sequence)) if blocks * _TMA_ALIGN != sequence else relative
+    by_res = rel_pad.view(batch, blocks, _TMA_ALIGN, heads, features).permute(2, 0, 3, 1, 4).contiguous()
+    m = batch * heads * blocks
+    a = by_res.view(_TMA_ALIGN, m, features)
+    out_backing = torch.empty((m, _TMA_ALIGN, width), device=a.device, dtype=a.dtype)
+    torch.bmm(a, shifted, out=out_backing.transpose(0, 1))
+    prof_2d = out_backing.view(batch * heads, blocks * _TMA_ALIGN, width)
+    if return_parts:
+        return prof_2d, shift, a, shifted, (blocks, width, start)
+    return prof_2d, shift
+
+
+@triton.jit
+def _fused_prof_bwd_wgrid_kernel(
+    DPROF,
+    A,
+    SHIFTED,
+    DA_PART,
+    DB_FP32,
+    M,
+    W,
+    R: tl.constexpr,
+    F_DIM: tl.constexpr,
+    BM: tl.constexpr,
+    BW: tl.constexpr,
+):  # pragma: no cover
+    """Strike #10: single-read streaming dprof_2d -> partial da + FP32 db (zero atomics, deterministic)."""
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_w = tl.program_id(1).to(tl.int64)
+    w0 = pid_w * BW
+    offs_w = w0 + tl.arange(0, BW)
+    w_ok = offs_w < W
+    offs_f = tl.arange(0, F_DIM)
+
+    # Keep shifted[pid_r, :, w_tile] ([F_DIM, BW]) resident in registers/SMEM
+    sh_ptrs = SHIFTED + (pid_r * F_DIM + offs_f[:, None]) * W + offs_w[None, :]
+    sh = tl.load(sh_ptrs, mask=w_ok[None, :], other=0.0)
+    sh_t = tl.trans(sh)  # [BW, F_DIM]
+
+    db_acc = tl.zeros([F_DIM, BW], dtype=tl.float32)
+    stride_dp_m = R * W
+    base_dp_r = pid_r * W
+    base_a_r = pid_r * M.to(tl.int64) * F_DIM
+    base_da = (pid_w * R + pid_r) * M.to(tl.int64) * F_DIM
+
+    for m0 in range(0, M, BM):
+        offs_m = m0 + tl.arange(0, BM)
+        m_ok = offs_m < M
+        dp_ptrs = DPROF + offs_m.to(tl.int64)[:, None] * stride_dp_m + base_dp_r + offs_w[None, :]
+        dp = tl.load(dp_ptrs, mask=m_ok[:, None] & w_ok[None, :], other=0.0)
+
+        da_tile = tl.dot(dp, sh_t)  # [BM, F_DIM]
+        da_ptrs = DA_PART + base_da + offs_m.to(tl.int64)[:, None] * F_DIM + offs_f[None, :]
+        tl.store(da_ptrs, da_tile.to(DA_PART.dtype.element_ty), mask=m_ok[:, None])
+
+        a_ptrs = A + base_a_r + offs_m.to(tl.int64)[:, None] * F_DIM + offs_f[None, :]
+        a_tile = tl.load(a_ptrs, mask=m_ok[:, None], other=0.0)
+        db_acc = tl.dot(tl.trans(a_tile), dp, db_acc)
+
+    db_ptrs = DB_FP32 + (pid_r * F_DIM + offs_f[:, None]) * W + offs_w[None, :]
+    tl.store(db_ptrs, db_acc, mask=w_ok[None, :])
+
+
+@triton.jit
+def _reduce_da_and_permute_kernel(
+    DA_PART,
+    D_REL_FULL,
+    M,
+    H: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    R: tl.constexpr,
+    F_DIM: tl.constexpr,
+    NW: tl.constexpr,
+    BM: tl.constexpr,
+):  # pragma: no cover
+    """Strike #10: reduce NW width-shards of da_part in FP32 and scatter directly to [B, blocks*R, H, F]."""
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1).to(tl.int64)
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    m_ok = offs_m < M
+    offs_f = tl.arange(0, F_DIM)
+
+    acc = tl.zeros([BM, F_DIM], dtype=tl.float32)
+    stride_nw = R * M.to(tl.int64) * F_DIM
+    base_r = pid_r * M.to(tl.int64) * F_DIM
+    for w_idx in tl.static_range(NW):
+        ptrs = DA_PART + w_idx * stride_nw + base_r + offs_m.to(tl.int64)[:, None] * F_DIM + offs_f[None, :]
+        acc += tl.load(ptrs, mask=m_ok[:, None], other=0.0).to(tl.float32)
+
+    blk = offs_m % BLOCKS
+    bh = offs_m // BLOCKS
+    b_idx = bh // H
+    h_idx = bh - b_idx * H
+    out_row = ((b_idx * BLOCKS + blk) * R + pid_r) * H + h_idx
+    out_ptrs = D_REL_FULL + out_row.to(tl.int64)[:, None] * F_DIM + offs_f[None, :]
+    tl.store(out_ptrs, acc.to(D_REL_FULL.dtype.element_ty), mask=m_ok[:, None])
+
+
+def _direct_d_tab_from_db(db: torch.Tensor, extent: int, start: int) -> torch.Tensor:
+    """Strike #10: zero-copy diagonal adjoint reduction of db [R, F, W] -> d_table [F, extent]."""
+    r_dim, f_dim, _ = db.shape
+    s_r, s_f, s_w = db.stride()
+    diag = db.as_strided(
+        size=(r_dim, f_dim, extent),
+        stride=(s_r + s_w, s_f, s_w),
+        storage_offset=db.storage_offset() + start * s_w,
+    )
+    return diag.sum(dim=0).flip(-1)
+
+
+def _aligned_profiles_tma_bwd_raw(
+    dprof_2d: torch.Tensor,
+    relative: torch.Tensor,
+    table: torch.Tensor,
+    query_offset: int,
+    *,
+    parts: tuple[torch.Tensor, torch.Tensor, tuple[int, int, int]] | None = None,
+    need_rel: bool = True,
+    need_tab: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Differentiate _aligned_profiles_tma_raw using Strike #10 single-read Triton kernel (or fallback)."""
+    if not need_rel and not need_tab:
+        return None, None
+    batch, sequence, heads, features = relative.shape
+    extent = table.shape[-1]
+    if parts is not None:
+        a, shifted, (blocks, width, start) = parts
+    else:
+        _, _, a, shifted, (blocks, width, start) = _aligned_profiles_tma_raw(
+            relative, table, query_offset, return_parts=True
+        )
+    m = batch * heads * blocks
+    can_direct_tab = start >= 0 and (start + _TMA_ALIGN - 1 + extent <= width)
+    use_fused = (
+        os.environ.get("INKLING2_FUSED_PROF_BWD", "1") != "0"
+        and need_rel
+        and need_tab
+        and HAVE_TRITON
+        and dprof_2d.is_cuda
+        and dprof_2d.dtype in (torch.bfloat16, torch.float16)
+        and 16 <= features <= 64
+        and (features & (features - 1)) == 0
+        and can_direct_tab
+    )
+    if use_fused:
+        bw = 128
+        bm = 128
+        nw = triton.cdiv(width, bw)
+        da_part = torch.empty((nw, _TMA_ALIGN, m, features), device=dprof_2d.device, dtype=dprof_2d.dtype)
+        db_fp32 = torch.empty((_TMA_ALIGN, features, width), device=dprof_2d.device, dtype=torch.float32)
+        dprof_c = dprof_2d if dprof_2d.is_contiguous() else dprof_2d.contiguous()
+        _fused_prof_bwd_wgrid_kernel[(_TMA_ALIGN, nw)](
+            dprof_c, a, shifted, da_part, db_fp32, m, width,
+            R=_TMA_ALIGN, F_DIM=features, BM=bm, BW=bw,
+            num_warps=4, num_stages=2,
+        )
+        d_rel_full = torch.empty((batch, blocks * _TMA_ALIGN, heads, features), device=relative.device, dtype=relative.dtype)
+        _reduce_da_and_permute_kernel[(_TMA_ALIGN, triton.cdiv(m, 128))](
+            da_part, d_rel_full, m,
+            H=heads, BLOCKS=blocks, R=_TMA_ALIGN, F_DIM=features, NW=nw, BM=128,
+            num_warps=4,
+        )
+        d_rel = d_rel_full[:, :sequence] if blocks * _TMA_ALIGN != sequence else d_rel_full
+        d_tab = _direct_d_tab_from_db(db_fp32, extent, start).to(table.dtype)
+        return d_rel, d_tab
+
+    # Fallback standard bmm path (still reuses zero-copy diagonal reduction when in-bounds)
+    go_v = dprof_2d.view(m, _TMA_ALIGN, width).transpose(0, 1)
+    d_rel = None
+    if need_rel:
+        da = torch.bmm(go_v, shifted.transpose(1, 2))
+        d_rel_full = da.view(_TMA_ALIGN, batch, heads, blocks, features).permute(1, 3, 0, 2, 4).reshape(
+            batch, blocks * _TMA_ALIGN, heads, features
+        )
+        d_rel = (d_rel_full[:, :sequence] if blocks * _TMA_ALIGN != sequence else d_rel_full).to(relative.dtype)
+    d_tab = None
+    if need_tab:
+        db = torch.bmm(a.transpose(1, 2), go_v)
+        if can_direct_tab:
+            d_tab = _direct_d_tab_from_db(db.float(), extent, start).to(table.dtype)
+        else:
+            with torch.enable_grad():
+                t_leaf = table.detach().requires_grad_(True)
+                flipped = F.pad(t_leaf.flip(-1), (_TMA_ALIGN - 1 + start, width - extent - start))
+                sh_ref = flipped.unfold(-1, width, 1).flip(1).transpose(0, 1)
+                (d_tab,) = torch.autograd.grad(sh_ref, t_leaf, db)
+    return d_rel, d_tab
+
+
+def _aligned_profiles_tma(relative: torch.Tensor, table: torch.Tensor, query_offset: int) -> tuple[torch.Tensor, int]:
+    """Build contiguous [B*H, G*128, PW] relative profiles via zero-copy strided cuBLAS bmm for TMA loads."""
+    batch, sequence, heads, features = relative.shape
+    extent = table.shape[-1]
+    blocks = -(-sequence // _TMA_ALIGN)
+    padded = -(-extent // _TMA_MARGIN) * _TMA_MARGIN
+    shift = -(-(padded + _TMA_MARGIN - query_offset) // _TMA_MARGIN)
+    slack = shift * _TMA_MARGIN - (padded + _TMA_MARGIN - query_offset)
+    width = padded + _TMA_ALIGN + 2 * _TMA_MARGIN + (_TMA_MARGIN if slack else 0)
+    width = -(-width // 64) * 64
+    start = padded - extent + _TMA_MARGIN + slack + 1
+    flipped = F.pad(table.flip(-1), (_TMA_ALIGN - 1 + start, width - extent - start))
+    shifted = flipped.unfold(-1, width, 1).flip(1).transpose(0, 1).contiguous()
+    if blocks * _TMA_ALIGN != sequence:
+        relative = F.pad(relative, (0, 0, 0, 0, 0, blocks * _TMA_ALIGN - sequence))
+    by_res = relative.view(batch, blocks, _TMA_ALIGN, heads, features).permute(2, 0, 3, 1, 4).contiguous()
+    m = batch * heads * blocks
+    prof_backing = _StridedProfileBMM.apply(by_res.view(_TMA_ALIGN, m, features), shifted)
+    return prof_backing.view(batch * heads, blocks * _TMA_ALIGN, width), shift
+
+
+@triton.jit
+def _htma_clear_uncovered_kernel(
+    DPROF_2D, LO, T, S, T_PROF, OFF, E, SHIFT,
+    H: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, PW: tl.constexpr,
+):  # pragma: no cover
+    """Zero only the uncovered columns of DPROF_2D around [kb_near, kb_end) before _htma_bwd_q_kernel."""
+    pid_m = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    m0 = pid_m * BM
+    offs_m = m0 + tl.arange(0, BM)
+    row_ok = offs_m < T
+    lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+    kb_lo = tl.min(lo, axis=0) // BN
+    q_last = tl.minimum(m0 + BM - 1, T - 1)
+    kb_end = tl.minimum(q_last + OFF, S - 1) // BN + 1
+    kb_near = tl.minimum(tl.maximum(tl.maximum(m0 + OFF - (E - 1), 0) // BN, kb_lo), kb_end)
+    block_start = (m0 // 128) * 128
+    col_shift = SHIFT * 64 - block_start
+    cov_lo = tl.where(m0 < T, kb_near * BN + col_shift, PW)
+    cov_hi = tl.where(m0 < T, kb_end * BN + col_shift, PW)
+    base = (pid_bh.to(tl.int64) * T_PROF + offs_m)[:, None] * PW
+    zero = tl.zeros([BM, BN], dtype=DPROF_2D.dtype.element_ty)
+    for c0 in range(0, PW, BN):
+        cols = c0 + tl.arange(0, BN)
+        if (c0 + BN <= cov_lo) | (c0 >= cov_hi):
+            tl.store(DPROF_2D + base + cols[None, :], zero, mask=(offs_m < T_PROF)[:, None] & (cols < PW)[None, :])
+        elif (c0 < cov_lo) | (c0 + BN > cov_hi):
+            uncov = (cols < cov_lo) | (cols >= cov_hi)
+            tl.store(DPROF_2D + base + cols[None, :], zero, mask=(offs_m < T_PROF)[:, None] & (uncov & (cols < PW))[None, :])
+
+
+@triton.jit
+def _softmax_term_gated_kernel(
+    GRAD, OUT, GATE, VALID, DO, DGATE, DELTA,
+    T, gate_stride_t, H: tl.constexpr, D: tl.constexpr, R: tl.constexpr, HW_TANH: tl.constexpr,
+):  # pragma: no cover
+    """Fused gate_context backward + softmax delta term (supports strided GATE)."""
+    rows = tl.program_id(0) * R + tl.arange(0, R)
+    total_rows = T * H
+    row_ok = rows < total_rows
+    offsets = (rows.to(tl.int64) * D)[:, None] + tl.arange(0, D)[None, :]
+    tok = rows // H
+    h_idx = rows - tok * H
+    gate_offsets = (tok.to(tl.int64) * gate_stride_t + h_idx.to(tl.int64) * D)[:, None] + tl.arange(0, D)[None, :]
+    v = tl.load(VALID + tok, mask=row_ok, other=0) != 0
+    v_f = tl.where(v, 1.0, 0.0)[:, None]
+    grad = tl.load(GRAD + offsets, mask=row_ok[:, None], other=0.0).to(tl.float32) * v_f
+    out = tl.load(OUT + offsets, mask=row_ok[:, None], other=0.0).to(tl.float32)
+    gate = tl.load(GATE + gate_offsets, mask=row_ok[:, None], other=0.0).to(tl.float32)
+    if HW_TANH:
+        sig = 0.5 + 0.5 * tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [0.5 * gate], dtype=tl.float32, is_pure=True, pack=1)
+    else:
+        sig = 1.0 / (1.0 + tl.math.exp2(-1.4426950408889634 * gate))
+    d_ctx = grad * sig
+    d_gate = d_ctx * out * (1.0 - sig)
+    tl.store(DELTA + rows, tl.sum(d_ctx * out, axis=1), mask=row_ok)
+    tl.store(DO + offsets, d_ctx.to(DO.dtype.element_ty), mask=row_ok[:, None])
+    tl.store(DGATE + offsets, d_gate.to(DGATE.dtype.element_ty), mask=row_ok[:, None])
+
+
+@triton.jit
+def _gate_from_cached_ctx_kernel(
+    OUT, GATE, VALID, GATED,
+    T, gate_stride_t, H: tl.constexpr, D: tl.constexpr, R: tl.constexpr, HW_TANH: tl.constexpr,
+):  # pragma: no cover
+    """Fast Triton gate_context for replay pass from cached BF16 context (supports strided GATE)."""
+    rows = tl.program_id(0) * R + tl.arange(0, R)
+    total_rows = T * H
+    row_ok = rows < total_rows
+    offsets = (rows.to(tl.int64) * D)[:, None] + tl.arange(0, D)[None, :]
+    tok = rows // H
+    h_idx = rows - tok * H
+    gate_offsets = (tok.to(tl.int64) * gate_stride_t + h_idx.to(tl.int64) * D)[:, None] + tl.arange(0, D)[None, :]
+    v = tl.load(VALID + tok, mask=row_ok, other=0) != 0
+    out = tl.load(OUT + offsets, mask=row_ok[:, None], other=0.0).to(tl.float32)
+    gate = tl.load(GATE + gate_offsets, mask=row_ok[:, None], other=0.0).to(tl.float32)
+    if HW_TANH:
+        sig = 0.5 + 0.5 * tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [0.5 * gate], dtype=tl.float32, is_pure=True, pack=1)
+    else:
+        sig = 1.0 / (1.0 + tl.math.exp2(-1.4426950408889634 * gate))
+    gated = tl.where(v[:, None], out * sig, 0.0)
+    tl.store(GATED + offsets, gated.to(GATED.dtype.element_ty), mask=row_ok[:, None])
+
+
+@triton.jit
+def _htma_fwd_kernel(
+    Q, K, V, PROF_2D, SINK, LO, OUT, LSE,
+    T, S, T_PROF, OFF, E, scale, SHIFT,
+    H: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, PW: tl.constexpr,
+    SPLIT_INTERIOR: tl.constexpr,
+    IS_LOCAL: tl.constexpr,
+    USE_TMA_OUT: tl.constexpr,
+):  # pragma: no cover
+    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh % H
+    kvh = h // (H // KVH)
+    m0 = pid_m * BM
+
+    q_desc = tl.make_tensor_descriptor(Q + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    k_desc = tl.make_tensor_descriptor(K + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    v_desc = tl.make_tensor_descriptor(V + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    p_desc = tl.make_tensor_descriptor(PROF_2D + pid_bh.to(tl.int64) * T_PROF * PW, shape=[T_PROF, PW], strides=[PW, 1], block_shape=[BM, BN])
+    if USE_TMA_OUT:
+        out_desc = tl.make_tensor_descriptor(OUT + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+
+    q = q_desc.load([m0, 0])
+    offs_m = m0 + tl.arange(0, BM)
+    row_ok = offs_m < T
+    row = (b * T + offs_m).to(tl.int64) * H + h
+    lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+    hi = offs_m + OFF
+    ln2_inv = 1.4426950408889634
+    scale_l2 = scale * ln2_inv
+    m_i = tl.load(SINK + row, mask=row_ok, other=0.0) * ln2_inv
+    l_i = tl.full([BM], 1.0, tl.float32)
+    acc = tl.zeros([BM, D], tl.float32)
+
+    kb_lo = tl.min(lo, axis=0) // BN
+    q_last = tl.minimum(m0 + BM - 1, T - 1)
+    kb_end = tl.minimum(q_last + OFF, S - 1) // BN + 1
+    prof_col_base = SHIFT * 64 - m0
+
+    if IS_LOCAL:
+        kb_near = kb_lo
+    else:
+        kb_near = tl.minimum(tl.maximum(tl.maximum(m0 + OFF - (E - 1), 0) // BN, kb_lo), kb_end)
+        for kb in range(kb_lo, kb_near):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            s = tl.dot(q, tl.trans(k)) * scale_l2
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+
+    if SPLIT_INTERIOR:
+        lo_max = tl.max(lo, axis=0)
+        if IS_LOCAL:
+            kb_int_lo = tl.maximum(kb_near, (lo_max + BN - 1) // BN)
+        else:
+            kb_int_lo = tl.maximum(kb_near, (tl.maximum(lo_max, (m0 + BM - 1 + OFF) - (E - 1)) + BN - 1) // BN)
+        kb_int_hi = tl.minimum(kb_end, (m0 + OFF + 1) // BN)
+        kb_int_lo = tl.minimum(kb_int_lo, kb_end)
+        kb_int_hi = tl.maximum(kb_int_hi, kb_int_lo)
+        for kb in range(kb_near, kb_int_lo):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+        for kb in range(kb_int_lo, kb_int_hi):
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+        for kb in range(kb_int_hi, kb_end):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+    else:
+        for kb in range(kb_near, kb_end):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+
+    out = acc / l_i[:, None]
+    lse = (m_i + tl.math.log2(l_i)) * 0.6931471805599453
+    if USE_TMA_OUT:
+        out_desc.store([m0, 0], out.to(OUT.dtype.element_ty))
+    else:
+        offs_d = tl.arange(0, D)
+        tl.store(OUT + (row * D)[:, None] + offs_d[None, :], out.to(OUT.dtype.element_ty), mask=row_ok[:, None])
+    tl.store(LSE + row, lse, mask=row_ok)
+
+
+@triton.jit
+def _htma_fwd_gated_kernel(
+    Q, K, V, PROF_2D, SINK, LO, GATE, VALID, OUT, GATED, LSE,
+    T, S, T_PROF, OFF, E, scale, SHIFT,
+    H: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, PW: tl.constexpr,
+    SPLIT_INTERIOR: tl.constexpr,
+    IS_LOCAL: tl.constexpr,
+    HW_TANH: tl.constexpr,
+):  # pragma: no cover
+    """HTMA forward with BF16 TMA-stored OUT (halving attention_replay HBM) and fused gate_context GATED output."""
+    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh % H
+    kvh = h // (H // KVH)
+    m0 = pid_m * BM
+
+    q_desc = tl.make_tensor_descriptor(Q + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    k_desc = tl.make_tensor_descriptor(K + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    v_desc = tl.make_tensor_descriptor(V + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    p_desc = tl.make_tensor_descriptor(PROF_2D + pid_bh.to(tl.int64) * T_PROF * PW, shape=[T_PROF, PW], strides=[PW, 1], block_shape=[BM, BN])
+    out_desc = tl.make_tensor_descriptor(OUT + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    gate_desc = tl.make_tensor_descriptor(GATE + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    gated_desc = tl.make_tensor_descriptor(GATED + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+
+    q = q_desc.load([m0, 0])
+    offs_m = m0 + tl.arange(0, BM)
+    row_ok = offs_m < T
+    row = (b * T + offs_m).to(tl.int64) * H + h
+    lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+    hi = offs_m + OFF
+    ln2_inv = 1.4426950408889634
+    scale_l2 = scale * ln2_inv
+    m_i = tl.load(SINK + row, mask=row_ok, other=0.0) * ln2_inv
+    l_i = tl.full([BM], 1.0, tl.float32)
+    acc = tl.zeros([BM, D], tl.float32)
+
+    kb_lo = tl.min(lo, axis=0) // BN
+    q_last = tl.minimum(m0 + BM - 1, T - 1)
+    kb_end = tl.minimum(q_last + OFF, S - 1) // BN + 1
+    prof_col_base = SHIFT * 64 - m0
+
+    if IS_LOCAL:
+        kb_near = kb_lo
+    else:
+        kb_near = tl.minimum(tl.maximum(tl.maximum(m0 + OFF - (E - 1), 0) // BN, kb_lo), kb_end)
+        for kb in range(kb_lo, kb_near):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            s = tl.dot(q, tl.trans(k)) * scale_l2
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+
+    if SPLIT_INTERIOR:
+        lo_max = tl.max(lo, axis=0)
+        if IS_LOCAL:
+            kb_int_lo = tl.maximum(kb_near, (lo_max + BN - 1) // BN)
+        else:
+            kb_int_lo = tl.maximum(kb_near, (tl.maximum(lo_max, (m0 + BM - 1 + OFF) - (E - 1)) + BN - 1) // BN)
+        kb_int_hi = tl.minimum(kb_end, (m0 + OFF + 1) // BN)
+        kb_int_lo = tl.minimum(kb_int_lo, kb_end)
+        kb_int_hi = tl.maximum(kb_int_hi, kb_int_lo)
+        for kb in range(kb_near, kb_int_lo):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+        for kb in range(kb_int_lo, kb_int_hi):
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+        for kb in range(kb_int_hi, kb_end):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+    else:
+        for kb in range(kb_near, kb_end):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            r = p_desc.load([m0, kb * BN + prof_col_base])
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            s = tl.where(allowed, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.math.exp2(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = v_desc.load([kb * BN, 0])
+            acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
+            m_i = m_new
+
+    out = acc / l_i[:, None]
+    lse = (m_i + tl.math.log2(l_i)) * 0.6931471805599453
+    out_desc.store([m0, 0], out.to(OUT.dtype.element_ty))
+    g_tile = gate_desc.load([m0, 0]).to(tl.float32)
+    if HW_TANH:
+        sig = 0.5 + 0.5 * tl.inline_asm_elementwise("tanh.approx.f32 $0, $1;", "=f,f", [0.5 * g_tile], dtype=tl.float32, is_pure=True, pack=1)
+    else:
+        sig = 1.0 / (1.0 + tl.math.exp2(-1.4426950408889634 * g_tile))
+    val = tl.load(VALID + b * T + offs_m, mask=row_ok, other=0) != 0
+    gated = tl.where(val[:, None], out * sig, 0.0)
+    gated_desc.store([m0, 0], gated.to(GATED.dtype.element_ty))
+    tl.store(LSE + row, lse, mask=row_ok)
+
+
+@triton.jit
+def _htma_bwd_q_kernel(
+    Q, K, V, PROF_2D, DPROF_2D, LO, LSE, DO, DELTA, DQ,
+    T, S, T_PROF, OFF, E, scale, SHIFT,
+    H: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, PW: tl.constexpr,
+    IS_LOCAL: tl.constexpr,
+):  # pragma: no cover
+    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
+    pid_bh = tl.program_id(1)
+    b = pid_bh // H
+    h = pid_bh % H
+    kvh = h // (H // KVH)
+    m0 = pid_m * BM
+
+    q_desc = tl.make_tensor_descriptor(Q + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    do_desc = tl.make_tensor_descriptor(DO + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+    k_desc = tl.make_tensor_descriptor(K + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    v_desc = tl.make_tensor_descriptor(V + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    p_desc = tl.make_tensor_descriptor(PROF_2D + pid_bh.to(tl.int64) * T_PROF * PW, shape=[T_PROF, PW], strides=[PW, 1], block_shape=[BM, BN])
+    dp_desc = tl.make_tensor_descriptor(DPROF_2D + pid_bh.to(tl.int64) * T_PROF * PW, shape=[T_PROF, PW], strides=[PW, 1], block_shape=[BM, BN])
+
+    q = q_desc.load([m0, 0])
+    do = do_desc.load([m0, 0])
+    offs_m = m0 + tl.arange(0, BM)
+    row_ok = offs_m < T
+    row = (b * T + offs_m).to(tl.int64) * H + h
+    lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+    ln2_inv = 1.4426950408889634
+    scale_l2 = scale * ln2_inv
+    lse = tl.load(LSE + row, mask=row_ok, other=0.0) * ln2_inv
+    delta = tl.load(DELTA + row, mask=row_ok, other=0.0)
+    hi = offs_m + OFF
+    block_start = (m0 // 128) * 128
+    prof_col_base = SHIFT * 64 - block_start
+
+    lo_min = tl.min(lo, axis=0)
+    lo_max = tl.max(lo, axis=0)
+    kb_lo = lo_min // BN
+    q_last = tl.minimum(m0 + BM - 1, T - 1)
+    kb_end = tl.minimum(q_last + OFF, S - 1) // BN + 1
+    dq = tl.zeros([BM, D], tl.float32)
+
+    if IS_LOCAL:
+        kb_near = kb_lo
+        kb_int_lo = tl.maximum(kb_near, (lo_max + BN - 1) // BN)
+    else:
+        kb_near = tl.minimum(tl.maximum(tl.maximum(m0 + OFF - (E - 1), 0) // BN, kb_lo), kb_end)
+        kb_int_lo = tl.maximum(kb_near, (tl.maximum(lo_max, (m0 + BM - 1 + OFF) - (E - 1)) + BN - 1) // BN)
+        for kb in range(kb_lo, kb_near):
+            offs_n = kb * BN + tl.arange(0, BN)
+            k = k_desc.load([kb * BN, 0])
+            v = v_desc.load([kb * BN, 0])
+            s = tl.dot(q, tl.trans(k)) * scale_l2
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dq = tl.dot(ds.to(k.dtype), k, dq)
+
+    kb_int_hi = tl.minimum(kb_end, (m0 + OFF + 1) // BN)
+    kb_int_lo = tl.minimum(kb_int_lo, kb_end)
+    kb_int_hi = tl.maximum(kb_int_hi, kb_int_lo)
+
+    for kb in range(kb_near, kb_int_lo):
+        offs_n = kb * BN + tl.arange(0, BN)
+        k = k_desc.load([kb * BN, 0])
+        v = v_desc.load([kb * BN, 0])
+        r = p_desc.load([m0, kb * BN + prof_col_base])
+        allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+        if IS_LOCAL:
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+        else:
+            in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+        p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+        if IS_LOCAL:
+            dp_desc.store([m0, kb * BN + prof_col_base], ds.to(DPROF_2D.dtype.element_ty))
+        else:
+            dp_desc.store([m0, kb * BN + prof_col_base], tl.where(in_rel, ds, 0.0).to(DPROF_2D.dtype.element_ty))
+
+    for kb in range(kb_int_lo, kb_int_hi):
+        k = k_desc.load([kb * BN, 0])
+        v = v_desc.load([kb * BN, 0])
+        r = p_desc.load([m0, kb * BN + prof_col_base])
+        s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+        p = tl.math.exp2(s - lse[:, None])
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+        dp_desc.store([m0, kb * BN + prof_col_base], ds.to(DPROF_2D.dtype.element_ty))
+
+    for kb in range(kb_int_hi, kb_end):
+        offs_n = kb * BN + tl.arange(0, BN)
+        k = k_desc.load([kb * BN, 0])
+        v = v_desc.load([kb * BN, 0])
+        r = p_desc.load([m0, kb * BN + prof_col_base])
+        allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+        if IS_LOCAL:
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+        else:
+            in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+        p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+        if IS_LOCAL:
+            dp_desc.store([m0, kb * BN + prof_col_base], ds.to(DPROF_2D.dtype.element_ty))
+        else:
+            dp_desc.store([m0, kb * BN + prof_col_base], tl.where(in_rel, ds, 0.0).to(DPROF_2D.dtype.element_ty))
+
+    offs_d = tl.arange(0, D)
+    tl.store(DQ + (row * D)[:, None] + offs_d[None, :], dq * scale, mask=row_ok[:, None])
+
+
+@triton.jit
+def _htma_bwd_k_kernel(
+    Q, K, V, PROF_2D, LO, LAST, LSE, DO, DELTA, DK, DV,
+    T, S, T_PROF, OFF, E, scale, SHIFT,
+    H: tl.constexpr, KVH: tl.constexpr, D: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, PW: tl.constexpr,
+    IS_LOCAL: tl.constexpr,
+):  # pragma: no cover
+    pid_n = tl.program_id(0)
+    pid_bk = tl.program_id(1)
+    b = pid_bk // KVH
+    kvh = pid_bk % KVH
+
+    k_desc = tl.make_tensor_descriptor(K + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    v_desc = tl.make_tensor_descriptor(V + (b.to(tl.int64) * S * KVH + kvh) * D, shape=[S, D], strides=[KVH * D, 1], block_shape=[BN, D])
+    k = k_desc.load([pid_n * BN, 0])
+    v = v_desc.load([pid_n * BN, 0])
+
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    col_ok = offs_n < S
+    last = tl.load(LAST + b * S + offs_n, mask=col_ok, other=-1)
+    last_min = tl.min(last, axis=0)
+    last_max = tl.max(last, axis=0)
+    qb_lo = tl.maximum(pid_n * BN - OFF, 0) // BM
+    qb_end = (tl.minimum(last_max, T - 1) + BM) // BM
+    if IS_LOCAL:
+        qb_far = qb_end
+    else:
+        qb_far = tl.maximum(pid_n * BN + BN - 1 + E - OFF + BM - 1, 0) // BM
+        qb_far = tl.minimum(tl.maximum(qb_far, qb_lo), qb_end)
+
+    qb_int_lo = tl.maximum(qb_lo, (pid_n * BN + BN - 1 - OFF + BM - 1) // BM)
+    m_hi_lim = tl.minimum(last_min, tl.minimum(T - 1, pid_n * BN + E - 1 - OFF))
+    qb_int_hi = tl.minimum(qb_far, (m_hi_lim + 1) // BM)
+    qb_int_lo = tl.minimum(qb_int_lo, qb_far)
+    qb_int_hi = tl.maximum(qb_int_hi, qb_int_lo)
+
+    ln2_inv = 1.4426950408889634
+    scale_l2 = scale * ln2_inv
+    dk = tl.zeros([BN, D], tl.float32)
+    dv = tl.zeros([BN, D], tl.float32)
+
+    for g in range(H // KVH):
+        h = kvh * (H // KVH) + g
+        pid_bh = b * H + h
+        q_desc = tl.make_tensor_descriptor(Q + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+        do_desc = tl.make_tensor_descriptor(DO + (b.to(tl.int64) * T * H + h) * D, shape=[T, D], strides=[H * D, 1], block_shape=[BM, D])
+        p_desc = tl.make_tensor_descriptor(PROF_2D + pid_bh.to(tl.int64) * T_PROF * PW, shape=[T_PROF, PW], strides=[PW, 1], block_shape=[BM, BN])
+        for qb in range(qb_lo, qb_int_lo):
+            m0 = qb * BM
+            offs_m = m0 + tl.arange(0, BM)
+            row_ok = offs_m < T
+            row = (b * T + offs_m).to(tl.int64) * H + h
+            q = q_desc.load([m0, 0])
+            do = do_desc.load([m0, 0])
+            lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+            lse = tl.load(LSE + row, mask=row_ok, other=0.0) * ln2_inv
+            delta = tl.load(DELTA + row, mask=row_ok, other=0.0)
+            hi = offs_m + OFF
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            block_start = (m0 // 128) * 128
+            r = p_desc.load([m0, pid_n * BN - block_start + SHIFT * 64])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+            dv = tl.dot(tl.trans(p).to(do.dtype), do, dv)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dk = tl.dot(tl.trans(ds).to(q.dtype), q, dk)
+        for qb in range(qb_int_lo, qb_int_hi):
+            m0 = qb * BM
+            offs_m = m0 + tl.arange(0, BM)
+            row = (b * T + offs_m).to(tl.int64) * H + h
+            q = q_desc.load([m0, 0])
+            do = do_desc.load([m0, 0])
+            lse = tl.load(LSE + row) * ln2_inv
+            delta = tl.load(DELTA + row)
+            block_start = (m0 // 128) * 128
+            r = p_desc.load([m0, pid_n * BN - block_start + SHIFT * 64])
+            s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            p = tl.math.exp2(s - lse[:, None])
+            dv = tl.dot(tl.trans(p).to(do.dtype), do, dv)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dk = tl.dot(tl.trans(ds).to(q.dtype), q, dk)
+        for qb in range(qb_int_hi, qb_far):
+            m0 = qb * BM
+            offs_m = m0 + tl.arange(0, BM)
+            row_ok = offs_m < T
+            row = (b * T + offs_m).to(tl.int64) * H + h
+            q = q_desc.load([m0, 0])
+            do = do_desc.load([m0, 0])
+            lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+            lse = tl.load(LSE + row, mask=row_ok, other=0.0) * ln2_inv
+            delta = tl.load(DELTA + row, mask=row_ok, other=0.0)
+            hi = offs_m + OFF
+            allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+            block_start = (m0 // 128) * 128
+            r = p_desc.load([m0, pid_n * BN - block_start + SHIFT * 64])
+            if IS_LOCAL:
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + r.to(tl.float32) * ln2_inv
+            else:
+                in_rel = allowed & ((hi[:, None] - offs_n[None, :]) < E)
+                s = tl.dot(q, tl.trans(k)) * scale_l2 + tl.where(in_rel, r.to(tl.float32) * ln2_inv, 0.0)
+            p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+            dv = tl.dot(tl.trans(p).to(do.dtype), do, dv)
+            dp = tl.dot(do, tl.trans(v))
+            ds = p * (dp - delta[:, None])
+            dk = tl.dot(tl.trans(ds).to(q.dtype), q, dk)
+        if not IS_LOCAL:
+            for qb in range(qb_far, qb_end):
+                m0 = qb * BM
+                offs_m = m0 + tl.arange(0, BM)
+                row_ok = offs_m < T
+                row = (b * T + offs_m).to(tl.int64) * H + h
+                q = q_desc.load([m0, 0])
+                do = do_desc.load([m0, 0])
+                lo = tl.load(LO + b * T + offs_m, mask=row_ok, other=2147483647)
+                lse = tl.load(LSE + row, mask=row_ok, other=0.0) * ln2_inv
+                delta = tl.load(DELTA + row, mask=row_ok, other=0.0)
+                hi = offs_m + OFF
+                s = tl.dot(q, tl.trans(k)) * scale_l2
+                allowed = (offs_n[None, :] >= lo[:, None]) & (offs_n[None, :] <= hi[:, None])
+                p = tl.where(allowed, tl.math.exp2(s - lse[:, None]), 0.0)
+                dv = tl.dot(tl.trans(p).to(do.dtype), do, dv)
+                dp = tl.dot(do, tl.trans(v))
+                ds = p * (dp - delta[:, None])
+                dk = tl.dot(tl.trans(ds).to(q.dtype), q, dk)
+    col = ((b * S + offs_n).to(tl.int64) * KVH + kvh) * D
+    offs_d = tl.arange(0, D)
+    tl.store(DK + col[:, None] + offs_d[None, :], dk * scale, mask=col_ok[:, None])
+    tl.store(DV + col[:, None] + offs_d[None, :], dv, mask=col_ok[:, None])
+
+
+class _HTMARelativeAttention(torch.autograd.Function):
+    """SM90/SM100 Zero-Transpose TMA relative attention with attention_replay support."""
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        prof_2d: torch.Tensor,
+        sink: torch.Tensor,
+        first: torch.Tensor,
+        last: torch.Tensor,
+        query_offset: int,
+        scale: float,
+        extent: int,
+        shift: int,
+        is_local: bool,
+    ) -> torch.Tensor:
+        bound = attention_replay.current()
+        kept = bound[0].take() if bound is not None and bound[1] == "replay" else None
+        if kept is not None and hasattr(kept[0], "restore"):
+            from .async_offload import attn_prefetch_ahead
+
+            kept = (kept[0].restore(), kept[1])
+            attn_prefetch_ahead(int(os.environ.get("INKLING2_ATTN_REPLAY_PREFETCH", "2") or "2"))
+        if kept is not None:
+            out, lse = kept
+            ctx.save_for_backward(q, k, v, prof_2d, sink, first, last, out, lse)
+            ctx.query_offset = query_offset
+            ctx.scale = scale
+            ctx.layout = (extent, shift, is_local)
+            return out
+        _ensure_tma_allocator()
+        batch, sequence, heads, width = q.shape
+        keys, kv_heads = k.shape[1], k.shape[2]
+        out = torch.empty(batch, sequence, heads, width, device=q.device, dtype=torch.float32)
+        lse = torch.empty(batch, sequence, heads, device=q.device, dtype=torch.float32)
+        _htma_fwd_kernel[(triton.cdiv(sequence, 128), batch * heads)](
+            q, k, v, prof_2d, sink, first, out, lse,
+            sequence, keys, prof_2d.shape[1], query_offset, extent, scale, shift,
+            H=heads, KVH=kv_heads, D=width, BM=128, BN=64, PW=prof_2d.shape[2],
+            SPLIT_INTERIOR=(is_local or extent >= 2048),
+            IS_LOCAL=is_local,
+            USE_TMA_OUT=False,
+            num_warps=4, num_stages=2,
+        )
+        if bound is not None and bound[1] == "record":
+            bound[0].record((out.detach(), lse))
+        ctx.save_for_backward(q, k, v, prof_2d, sink, first, last, out, lse)
+        ctx.query_offset = query_offset
+        ctx.scale = scale
+        ctx.layout = (extent, shift, is_local)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad_out: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        _ensure_tma_allocator()
+        q, k, v, prof_2d, sink, first, last, out, lse = ctx.saved_tensors
+        batch, sequence, heads, width = q.shape
+        keys, kv_heads = k.shape[1], k.shape[2]
+        extent, shift, is_local = ctx.layout
+        delta = torch.empty_like(lse)
+        do = torch.empty_like(q)
+        _softmax_term_kernel[(triton.cdiv(lse.numel(), _TERM_ROWS),)](
+            grad_out.contiguous(), out, do, delta, lse.numel(), D=width, R=_TERM_ROWS
+        )
+        dq = torch.empty_like(q)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        dprof_2d = torch.empty_like(prof_2d)
+        from .gluon_attention import can_use_gluon_sm100_attention, launch_gluon_sm100_bwd
+
+        if can_use_gluon_sm100_attention(q, k, prof_2d, ctx.query_offset):
+            _htma_clear_uncovered_kernel[(triton.cdiv(prof_2d.shape[1], 128), batch * heads)](
+                dprof_2d, first, sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, shift,
+                H=heads, BM=128, BN=128, PW=prof_2d.shape[2],
+            )
+            launch_gluon_sm100_bwd(
+                q, k, v, prof_2d, dprof_2d, first, last, lse, do, delta, dq, dk, dv,
+                query_offset=ctx.query_offset, extent=extent, scale=ctx.scale, shift=shift, is_local=is_local,
+            )
+        else:
+            bm_q, bn_q, w_q, s_q = 64, 32, 4, 3
+            _htma_clear_uncovered_kernel[(triton.cdiv(prof_2d.shape[1], bm_q), batch * heads)](
+                dprof_2d, first, sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, shift,
+                H=heads, BM=bm_q, BN=bn_q, PW=prof_2d.shape[2],
+            )
+            _htma_bwd_q_kernel[(triton.cdiv(sequence, bm_q), batch * heads)](
+                q, k, v, prof_2d, dprof_2d, first, lse, do, delta, dq,
+                sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, ctx.scale, shift,
+                H=heads, KVH=kv_heads, D=width, BM=bm_q, BN=bn_q, PW=prof_2d.shape[2],
+                IS_LOCAL=is_local,
+                num_warps=w_q, num_stages=s_q,
+            )
+            _htma_bwd_k_kernel[(triton.cdiv(keys, 128), batch * kv_heads)](
+                q, k, v, prof_2d, first, last, lse, do, delta, dk, dv,
+                sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, ctx.scale, shift,
+                H=heads, KVH=kv_heads, D=width, BM=64, BN=128, PW=prof_2d.shape[2],
+                IS_LOCAL=is_local,
+                num_warps=8, num_stages=2,
+            )
+        dsink = -torch.exp(sink - lse) * delta
+        return dq, dk, dv, dprof_2d, dsink, None, None, None, None, None, None, None
+
+
+class _HTMARelativeAttentionGated(torch.autograd.Function):
+    """SM90/SM100 TMA relative attention fused with gate_context + transient prof_2d (Strike #6A) + fused prof_b (Strike #10)."""
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        relative: torch.Tensor,
+        table: torch.Tensor,
+        sink: torch.Tensor,
+        gate: torch.Tensor,
+        valid: torch.Tensor,
+        first: torch.Tensor,
+        last: torch.Tensor,
+        query_offset: int,
+        scale: float,
+        extent: int,
+        is_local: bool,
+    ) -> torch.Tensor:
+        bound = attention_replay.current()
+        kept = bound[0].take() if bound is not None and bound[1] == "replay" else None
+        if kept is not None and hasattr(kept[0], "restore"):
+            from .async_offload import attn_prefetch_ahead
+
+            kept = (kept[0].restore(), kept[1])
+            attn_prefetch_ahead(int(os.environ.get("INKLING2_ATTN_REPLAY_PREFETCH", "2") or "2"))
+        batch, sequence, heads, width = q.shape
+        # Zero-copy strided gate view when gate is a contiguous-inner slice (e.g. from fused qkvr/qrg projection).
+        if (
+            gate.ndim == 3
+            and gate.stride(-1) == 1
+            and gate.stride(0) == sequence * gate.stride(1)
+            and (gate.stride(1) * gate.element_size()) % 16 == 0
+            and (gate.data_ptr() % 16) == 0
+        ):
+            gate_4d = gate.view(batch, sequence, heads, width)
+        else:
+            gate_4d = gate.contiguous().view_as(q)
+        gate_stride_t = gate_4d.stride(1)
+        valid_c = valid if valid.is_contiguous() else valid.contiguous()
+        hw_tanh = torch.cuda.get_device_capability(q.device)[0] >= 9
+        if kept is not None:
+            out_bf16, lse = kept
+            gated_4d = torch.empty_like(q)
+            _gate_from_cached_ctx_kernel[(triton.cdiv(batch * sequence * heads, _TERM_ROWS),)](
+                out_bf16, gate_4d, valid_c, gated_4d,
+                batch * sequence, gate_stride_t, H=heads, D=width, R=_TERM_ROWS, HW_TANH=hw_tanh,
+            )
+            # Strike #6A: save only compact (relative, table) (~48 MiB) instead of 4.03 GiB prof_2d!
+            ctx.save_for_backward(q, k, v, relative, table, sink, gate_4d, valid_c, first, last, out_bf16, lse)
+            ctx.query_offset = query_offset
+            ctx.scale = scale
+            ctx.layout = (extent, is_local)
+            return gated_4d.flatten(2)
+        _ensure_tma_allocator()
+        keys, kv_heads = k.shape[1], k.shape[2]
+        out_bf16 = torch.empty(batch, sequence, heads, width, device=q.device, dtype=q.dtype)
+        gated_4d = torch.empty(batch, sequence, heads, width, device=q.device, dtype=q.dtype)
+        lse = torch.empty(batch, sequence, heads, device=q.device, dtype=torch.float32)
+        with torch.no_grad():
+            prof_2d, shift = _aligned_profiles_tma_raw(relative, table, query_offset)
+        from .gluon_attention import can_use_gluon_sm100_attention, launch_gluon_sm100_fwd
+
+        if can_use_gluon_sm100_attention(q, k, prof_2d, query_offset):
+            launch_gluon_sm100_fwd(
+                q, k, v, prof_2d, sink, first, out_bf16, lse,
+                gate_4d=gate_4d, valid=valid_c, gated_4d=gated_4d,
+                query_offset=query_offset, extent=extent, scale=scale, shift=shift, is_local=is_local,
+            )
+        else:
+            gate_c = gate_4d if gate_4d.is_contiguous() else gate_4d.contiguous()
+            _htma_fwd_gated_kernel[(triton.cdiv(sequence, 128), batch * heads)](
+                q, k, v, prof_2d, sink, first, gate_c, valid_c, out_bf16, gated_4d, lse,
+                sequence, keys, prof_2d.shape[1], query_offset, extent, scale, shift,
+                H=heads, KVH=kv_heads, D=width, BM=128, BN=64, PW=prof_2d.shape[2],
+                SPLIT_INTERIOR=(is_local or extent >= 2048),
+                IS_LOCAL=is_local,
+                HW_TANH=hw_tanh,
+                num_warps=4, num_stages=2,
+            )
+        del prof_2d
+        if bound is not None and bound[1] == "record":
+            _attn_skip = int(os.environ.get("INKLING2_ATTN_REPLAY_SKIP_FIRST", "0") or "0")
+            _attn_off = int(os.environ.get("INKLING2_ATTN_REPLAY_OFFLOAD_FIRST", "0") or "0")
+            if _attn_skip > 0 or _attn_off > 0:
+                global _ATTN_REPLAY_FWD_IDX
+                _idx = _ATTN_REPLAY_FWD_IDX
+                _ATTN_REPLAY_FWD_IDX += 1
+                if _idx < _attn_skip:
+                    bound[0].record(None)  # type: ignore[arg-type]
+                elif _attn_off > 0 and _idx < _attn_off:
+                    from .async_offload import OffloadedTensorHandle, attn_register_offload
+
+                    _h = OffloadedTensorHandle(out_bf16.detach())
+                    attn_register_offload(_h, lse)
+                    bound[0].record((_h, lse))
+                else:
+                    bound[0].record((out_bf16.detach(), lse))
+            else:
+                bound[0].record((out_bf16.detach(), lse))
+        ctx.save_for_backward(q, k, v, relative, table, sink, gate_4d, valid_c, first, last, out_bf16, lse)
+        ctx.query_offset = query_offset
+        ctx.scale = scale
+        ctx.layout = (extent, is_local)
+        return gated_4d.flatten(2)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad_gated: torch.Tensor) -> tuple[torch.Tensor | None, ...]:
+        _ensure_tma_allocator()
+        q, k, v, relative, table, sink, gate_4d, valid_c, first, last, out_bf16, lse = ctx.saved_tensors
+        batch, sequence, heads, width = q.shape
+        keys, kv_heads = k.shape[1], k.shape[2]
+        extent, is_local = ctx.layout
+        # Strike #6A: rebuild transient prof_2d and reuse (a, shifted, meta) directly in Strike #10 prof_b!
+        prof_2d, shift, a, shifted, meta = _aligned_profiles_tma_raw(
+            relative, table, ctx.query_offset, return_parts=True
+        )
+        delta = torch.empty_like(lse)
+        do = torch.empty_like(q)
+        dgate = torch.empty_like(q)
+        hw_tanh = torch.cuda.get_device_capability(q.device)[0] >= 9
+        _softmax_term_gated_kernel[(triton.cdiv(lse.numel(), _TERM_ROWS),)](
+            grad_gated if grad_gated.is_contiguous() else grad_gated.contiguous(),
+            out_bf16, gate_4d, valid_c, do, dgate, delta,
+            batch * sequence, gate_4d.stride(1), H=heads, D=width, R=_TERM_ROWS, HW_TANH=hw_tanh,
+        )
+        dq = torch.empty_like(q)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        dprof_2d = torch.empty_like(prof_2d)
+        from .gluon_attention import can_use_gluon_sm100_attention, launch_gluon_sm100_bwd
+
+        if can_use_gluon_sm100_attention(q, k, prof_2d, ctx.query_offset):
+            _htma_clear_uncovered_kernel[(triton.cdiv(prof_2d.shape[1], 128), batch * heads)](
+                dprof_2d, first, sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, shift,
+                H=heads, BM=128, BN=128, PW=prof_2d.shape[2],
+            )
+            launch_gluon_sm100_bwd(
+                q, k, v, prof_2d, dprof_2d, first, last, lse, do, delta, dq, dk, dv,
+                query_offset=ctx.query_offset, extent=extent, scale=ctx.scale, shift=shift, is_local=is_local,
+            )
+        else:
+            bm_q, bn_q, w_q, s_q = 64, 32, 4, 3
+            _htma_clear_uncovered_kernel[(triton.cdiv(prof_2d.shape[1], bm_q), batch * heads)](
+                dprof_2d, first, sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, shift,
+                H=heads, BM=bm_q, BN=bn_q, PW=prof_2d.shape[2],
+            )
+            _htma_bwd_q_kernel[(triton.cdiv(sequence, bm_q), batch * heads)](
+                q, k, v, prof_2d, dprof_2d, first, lse, do, delta, dq,
+                sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, ctx.scale, shift,
+                H=heads, KVH=kv_heads, D=width, BM=bm_q, BN=bn_q, PW=prof_2d.shape[2],
+                IS_LOCAL=is_local,
+                num_warps=w_q, num_stages=s_q,
+            )
+            _htma_bwd_k_kernel[(triton.cdiv(keys, 128), batch * kv_heads)](
+                q, k, v, prof_2d, first, last, lse, do, delta, dk, dv,
+                sequence, keys, prof_2d.shape[1], ctx.query_offset, extent, ctx.scale, shift,
+                H=heads, KVH=kv_heads, D=width, BM=64, BN=128, PW=prof_2d.shape[2],
+                IS_LOCAL=is_local,
+                num_warps=8, num_stages=2,
+            )
+        del prof_2d
+        d_rel, d_table = _aligned_profiles_tma_bwd_raw(
+            dprof_2d,
+            relative,
+            table,
+            ctx.query_offset,
+            parts=(a, shifted, meta),
+            need_rel=ctx.needs_input_grad[3],
+            need_tab=ctx.needs_input_grad[4],
+        )
+        del dprof_2d
+        dsink = -torch.exp(sink - lse) * delta
+        return dq, dk, dv, d_rel, d_table, dsink, dgate.flatten(2), None, None, None, None, None, None, None
+
+
 def relative_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1020,49 +2212,103 @@ def relative_attention(
     query_offset: int,
     window: int | None,
 ) -> torch.Tensor:
-    """Attend to the keys of each query's document, with relative logits and a zero-valued sink.
-
-    Args:
-        q: Queries [batch, sequence, heads, head_dim].
-        k: Keys [batch, key_sequence, kv_heads, head_dim] in q's dtype.
-        v: Values [batch, key_sequence, kv_heads, head_dim] in q's dtype.
-        relative: Relative features [batch, sequence, heads, d_rel].
-        table: Relative table [d_rel, extent]; column d holds distance d, and the relative
-            logit of a query and a key at distance d is their product's column d, zero from
-            the extent on.
-        sink: Sink logits [batch, sequence, heads].
-        valid: Boolean query validity [batch, sequence].
-        positions: Logical query positions [batch, sequence], restarting at each document.
-        key_valid: Boolean key validity [batch, key_sequence], global under CP.
-        key_positions: Logical key positions [batch, key_sequence].
-        query_offset: Global column of the first local query, zero without CP.
-        window: Largest number of keys a local-attention query sees; None in full layers.
-
-    Returns:
-        FP32 context [batch, sequence, heads, head_dim]. Scores, softmax and sums accumulate
-        in FP32; probabilities are rounded to the value dtype for the value product. Invalid
-        queries return zero. Gradients reach q, k, v, relative, table and sink.
-    """
+    """Attend to the keys of each query's document, with relative logits and a zero-valued sink."""
     if not HAVE_TRITON:
         raise ImportError("The Triton attention kernel requires the triton package")
     width = q.shape[-1]
-    # Triton tiles need a power-of-two width of at least 16; zero channels change no product.
     width_pad = max(16, 1 << (width - 1).bit_length()) - width
     if width_pad:
         q, k, v = F.pad(q, (0, width_pad)), F.pad(k, (0, width_pad)), F.pad(v, (0, width_pad))
     first, last = _layout_ranges(valid, positions, key_valid, key_positions, query_offset, window)
-    profiles, shift = _aligned_profiles(relative, table, query_offset)
-    out = _RelativeAttention.apply(
+    extent = table.shape[-1]
+    is_local = window is not None and window <= extent
+    use_htma = (
+        hasattr(tl, "make_tensor_descriptor")
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.shape[-1] >= 64
+        and q.shape[-1] % 16 == 0
+        and torch.cuda.get_device_capability(q.device)[0] >= 9
+    )
+    if use_htma:
+        prof_2d, shift = _aligned_profiles_tma(relative, table, query_offset)
+        out = _HTMARelativeAttention.apply(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            prof_2d,
+            sink.float().contiguous(),
+            first,
+            last,
+            query_offset,
+            width**-0.5,
+            extent,
+            shift,
+            is_local,
+        )
+    else:
+        profiles, shift = _aligned_profiles(relative, table, query_offset)
+        out = _RelativeAttention.apply(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            profiles,
+            sink.float().contiguous(),
+            first,
+            last,
+            query_offset,
+            width**-0.5,
+            extent,
+            shift,
+        )
+    return out[..., :width] if width_pad else out
+
+
+def relative_attention_gated(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    relative: torch.Tensor,
+    table: torch.Tensor,
+    sink: torch.Tensor,
+    gate: torch.Tensor,
+    valid: torch.Tensor,
+    positions: torch.Tensor,
+    key_valid: torch.Tensor,
+    key_positions: torch.Tensor,
+    query_offset: int,
+    window: int | None,
+) -> torch.Tensor | None:
+    """Fused SM90/SM100 TMA relative attention + gate_context returning BF16 [B, T, H*D], or None if unsupported."""
+    if not HAVE_TRITON:
+        return None
+    width = q.shape[-1]
+    width_pad = max(16, 1 << (width - 1).bit_length()) - width
+    if (
+        width_pad != 0
+        or not hasattr(tl, "make_tensor_descriptor")
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or width < 64
+        or width % 16 != 0
+        or torch.cuda.get_device_capability(q.device)[0] < 9
+    ):
+        return None
+    first, last = _layout_ranges(valid, positions, key_valid, key_positions, query_offset, window)
+    extent = table.shape[-1]
+    is_local = window is not None and window <= extent
+    return _HTMARelativeAttentionGated.apply(
         q.contiguous(),
         k.contiguous(),
         v.contiguous(),
-        profiles,
+        relative,
+        table,
         sink.float().contiguous(),
+        gate,
+        valid,
         first,
         last,
         query_offset,
         width**-0.5,
-        table.shape[-1],
-        shift,
+        extent,
+        is_local,
     )
-    return out[..., :width] if width_pad else out

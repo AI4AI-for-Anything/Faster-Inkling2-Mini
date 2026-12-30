@@ -229,3 +229,34 @@ class Inkling2Processor(ProcessorMixin):
         if return_assistant_tokens_mask:
             result["assistant_masks"] = torch.as_tensor(result["assistant_masks"], dtype=torch.long)
         return BatchFeature(dict(result)) if return_dict else result["input_ids"]
+
+    def estimate_packed_tokens(self, conversation: list[dict[str, Any]]) -> tuple[int, int]:
+        """Count unshifted chat and image tokens from image headers without pixel decode."""
+        output, media_tokens = [], 0
+        for message in conversation:
+            role = message["role"]
+            content = message["content"]
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            parts = []
+            for item in content:
+                if item["type"] == "text":
+                    parts.append({"type": "text", "text": item["text"]})
+                elif item["type"] == "image" and role != "assistant":
+                    image = item.get("image")
+                    if isinstance(image, Image.Image):
+                        width, height = image.size
+                    elif isinstance(image, (str, os.PathLike)):
+                        with Image.open(image) as im:
+                            width, height = im.size
+                    else:
+                        raise TypeError("Inkling2 images must be PIL images or file paths")
+                    num_tokens = ((height + 39) // 40) * ((width + 39) // 40)
+                    media_tokens += num_tokens
+                    parts.append({"type": "image", "num_tokens": num_tokens})
+                else:
+                    raise ValueError("Inkling2 SFT supports input images and text only")
+            output.append({"role": role, "content": parts})
+        res = self.tokenizer.apply_chat_template(output, tokenize=True, return_dict=True)
+        ids = res["input_ids"]
+        return len(ids), media_tokens

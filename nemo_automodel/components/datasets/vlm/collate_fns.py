@@ -1851,6 +1851,17 @@ def packed_sequence_thd_vlm_collater(
     input_ids = torch.stack([_pad_seq(x["input_ids"], padding_idx, max_len) for x in batch])
     labels = torch.stack([_pad_seq(x["labels"], LABEL_PAD, max_len) for x in batch])
 
+    mm_token_type_ids = None
+    if any(x.get("mm_token_type_ids") is not None for x in batch):
+        mm_token_type_ids = torch.stack(
+            [
+                _pad_seq(x["mm_token_type_ids"], 0, max_len)
+                if x.get("mm_token_type_ids") is not None
+                else torch.zeros_like(input_ids[0])
+                for x in batch
+            ]
+        )
+
     vision_types = None
     if any(x.get("vision_token_types") is not None for x in batch):
         vision_types = torch.stack(
@@ -1951,6 +1962,8 @@ def packed_sequence_thd_vlm_collater(
     if any(count > 0 for count in video_counts):
         result["n_videos_per_sample"] = torch.tensor(video_counts, dtype=torch.long)
 
+    if mm_token_type_ids is not None:
+        result["mm_token_type_ids"] = mm_token_type_ids
     if vision_types is not None:
         result["vision_token_types"] = vision_types
     return result

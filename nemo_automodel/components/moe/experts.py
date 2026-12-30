@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import re
 from contextlib import nullcontext
 from functools import partial
@@ -26,10 +27,16 @@ import torch.utils.checkpoint as torch_checkpoint
 from torch.autograd import Function
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
+from torch.utils._python_dispatch import _disable_current_modes
 
 from nemo_automodel.components.moe import swiglu_triton
 from nemo_automodel.components.moe.config import MoEConfig, NcclEpConfig
-from nemo_automodel.components.moe.megatron.fused_a2a import hybridep_combine_output_cached
+from nemo_automodel.components.moe.megatron.fused_a2a import (
+    hybridep_combine_output_cached,
+    moe_combine_replay,
+    moe_dispatch_nvfp4_replay,
+    should_record_moe_dispatch_nvfp4,
+)
 from nemo_automodel.components.moe.megatron.moe_utils import (
     weighted_bias_geglu_impl,
     weighted_bias_swiglu_impl,
@@ -44,6 +51,9 @@ from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp3
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
 from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+from nemo_automodel.shared.recompute_replay import RecomputeReplay
+
+torch_ep_permute_replay: RecomputeReplay[tuple] = RecomputeReplay("Torch EP permute")
 
 _HAVE_TE, transformer_engine = safe_import_te()
 _HAVE_TRITON, triton = safe_import("triton")
@@ -215,6 +225,234 @@ if _BIAS_GRAD_TRITON_AVAILABLE:
         tl.store(grad_bias_ptr + expert_idx * hidden + hidden_offsets, total, mask=hidden_offsets < hidden)
 
 # ── EP variable-length collective helpers ──
+
+
+class _AllGatherEqualFn(Function):
+    """Equal-length EP all-gather with reduce-scatter backward (2x less bwd traffic + NVLS)."""
+
+    @staticmethod
+    def forward(ctx, local_tensor: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        world_size = dist.get_world_size(group)
+        local_c = local_tensor.contiguous()
+        out = torch.empty(
+            (world_size * local_c.size(0),) + tuple(local_c.shape[1:]),
+            dtype=local_c.dtype,
+            device=local_c.device,
+        )
+        dist.all_gather_into_tensor(out, local_c, group=group)
+        ctx.group = group
+        ctx.local_len = local_c.size(0)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_full = grad_output.contiguous()
+        grad_local = torch.empty(
+            (ctx.local_len,) + tuple(grad_full.shape[1:]),
+            dtype=grad_full.dtype,
+            device=grad_full.device,
+        )
+        dist.reduce_scatter_tensor(grad_local, grad_full, op=dist.ReduceOp.SUM, group=ctx.group)
+        return grad_local, None
+
+
+def _get_sm100_moe_kernels():
+    """Return compiled SM100 zero-atomic MoE permute/gather/reduce CUDA module, or None."""
+    if os.environ.get("INKLING2_SM100_MOE_PERMUTE", "1") == "0":
+        return None
+    try:
+        from nemo_automodel.components.models.inkling2.cuda_kernels import get_sm100_kernels
+
+        mod = get_sm100_kernels()
+        if mod is not None and hasattr(mod, "moe_token_centric_reduce_bf16"):
+            return mod
+    except Exception:
+        pass
+    return None
+
+
+class _ReduceScatterEqualFn(Function):
+    """Equal-length EP reduce-scatter (BF16) with all-gather backward + optional recompute cache."""
+
+    @staticmethod
+    def forward(
+        ctx, full_tensor: torch.Tensor, group: dist.ProcessGroup, cache_output: bool = False
+    ) -> torch.Tensor:
+        world_size = dist.get_world_size(group)
+        ctx.group = group
+        ctx.world_size = world_size
+        replay = moe_combine_replay.current() if cache_output else None
+        if replay is not None and replay[1] == "replay":
+            cached = replay[0].take()
+            if cached is not None:
+                return cached
+        full_c = full_tensor.contiguous()
+        local_len = full_c.size(0) // world_size
+        out = torch.empty(
+            (local_len,) + tuple(full_c.shape[1:]),
+            dtype=full_c.dtype,
+            device=full_c.device,
+        )
+        dist.reduce_scatter_tensor(out, full_c, op=dist.ReduceOp.SUM, group=group)
+        if replay is not None and replay[1] == "record":
+            replay[0].record(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_local: torch.Tensor):
+        grad_c = grad_local.contiguous()
+        grad_full = torch.empty(
+            (ctx.world_size * grad_c.size(0),) + tuple(grad_c.shape[1:]),
+            dtype=grad_c.dtype,
+            device=grad_c.device,
+        )
+        dist.all_gather_into_tensor(grad_full, grad_c, group=ctx.group)
+        return grad_full, None, None
+
+
+class _FusedRowGatherFn(Function):
+    """SM100 128-bit row gather fwd + zero-atomic token-centric FP32-acc reduce bwd (with PyTorch fallback)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, row_ids: torch.Tensor, inv_idx: Optional[torch.Tensor] = None) -> torch.Tensor:
+        ctx.save_for_backward(row_ids, inv_idx)
+        ctx.num_rows = x.size(0)
+        ctx.x_dtype = x.dtype
+        mod = _get_sm100_moe_kernels()
+        if (
+            mod is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.size(1) % 8 == 0
+            and row_ids.dtype == torch.int32
+        ):
+            x_c = x.contiguous()
+            out = torch.empty((row_ids.size(0), x_c.size(1)), dtype=torch.bfloat16, device=x_c.device)
+            mod.moe_row_gather_bf16(x_c, row_ids.contiguous(), out)
+            return out
+        return x.index_select(0, row_ids.long())
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        row_ids, inv_idx = ctx.saved_tensors
+        grad_c = grad_out.contiguous()
+        mod = _get_sm100_moe_kernels()
+        if (
+            mod is not None
+            and inv_idx is not None
+            and grad_c.is_cuda
+            and grad_c.dtype == torch.bfloat16
+            and ctx.x_dtype == torch.bfloat16
+            and grad_c.size(1) % 8 == 0
+            and inv_idx.size(1) <= 32
+        ):
+            grad_x = torch.empty((ctx.num_rows, grad_c.size(1)), dtype=torch.bfloat16, device=grad_c.device)
+            mod.moe_token_centric_reduce_bf16(grad_c, inv_idx, grad_x)
+            return grad_x, None, None
+        grad_x = torch.zeros(
+            (ctx.num_rows, grad_c.size(1)),
+            dtype=grad_c.dtype,
+            device=grad_c.device,
+        )
+        grad_x.index_add_(0, row_ids.long(), grad_c)
+        return grad_x.to(ctx.x_dtype), None, None
+
+
+class _FusedRowScatterAddFn(Function):
+    """SM100 zero-atomic token-centric FP32-acc unpermute-reduce fwd + 128-bit gather bwd (+ recompute deferral)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        src: torch.Tensor,
+        row_ids: torch.Tensor,
+        inv_idx: Optional[torch.Tensor],
+        num_rows: int,
+        out_dtype: torch.dtype,
+        defer_if_cached: bool = False,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(row_ids)
+        ctx.src_dtype = src.dtype
+        if defer_if_cached and hybridep_combine_output_cached():
+            return src.new_empty((1,), dtype=out_dtype)
+        mod = _get_sm100_moe_kernels()
+        if (
+            mod is not None
+            and inv_idx is not None
+            and src.is_cuda
+            and src.dtype == torch.bfloat16
+            and out_dtype == torch.bfloat16
+            and src.size(1) % 8 == 0
+            and inv_idx.size(1) <= 32
+        ):
+            out = torch.empty((num_rows, src.size(1)), dtype=torch.bfloat16, device=src.device)
+            mod.moe_token_centric_reduce_bf16(src.contiguous(), inv_idx, out)
+            return out
+        acc = torch.zeros((num_rows, src.size(1)), dtype=torch.float32, device=src.device)
+        acc.index_add_(0, row_ids.long(), src.float())
+        return acc.to(out_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (row_ids,) = ctx.saved_tensors
+        mod = _get_sm100_moe_kernels()
+        if (
+            mod is not None
+            and grad_out.is_cuda
+            and grad_out.dtype == torch.bfloat16
+            and ctx.src_dtype == torch.bfloat16
+            and grad_out.size(1) % 8 == 0
+            and row_ids.dtype == torch.int32
+        ):
+            grad_c = grad_out.contiguous()
+            out = torch.empty((row_ids.size(0), grad_c.size(1)), dtype=torch.bfloat16, device=grad_c.device)
+            mod.moe_row_gather_bf16(grad_c, row_ids.contiguous(), out)
+            return out, None, None, None, None, None
+        return grad_out.index_select(0, row_ids.long()).to(ctx.src_dtype), None, None, None, None, None
+
+
+def _fast_permute_indices_for_grouped_mm(
+    indices: torch.Tensor,
+    token_mask: Optional[torch.Tensor],
+    n_local_experts: int,
+    experts_start_idx: int,
+):
+    """Low-sync integer-only token permutation + SM100 inverse-map builder for torch._grouped_mm."""
+    num_tokens, topk = indices.shape
+    experts_end_idx = experts_start_idx + n_local_experts
+
+    flat_indices = indices.reshape(-1)
+    local_mask = (flat_indices >= experts_start_idx) & (flat_indices < experts_end_idx)
+    if token_mask is not None:
+        valid_flat = token_mask.unsqueeze(-1).expand_as(indices).reshape(-1)
+        local_mask = valid_flat & local_mask
+
+    # Single nonzero() call replaces 4 boolean-mask syncs + unused slot_ids sync + bincount sync.
+    local_pos = torch.nonzero(local_mask).squeeze(1)
+    if local_pos.numel() == 0:
+        empty_ids = local_pos.to(torch.int32)
+        zeros_tpe = torch.zeros(n_local_experts, dtype=torch.int32, device=indices.device)
+        return empty_ids, None, local_pos, zeros_tpe, zeros_tpe
+
+    local_expert_ids = (flat_indices.index_select(0, local_pos) - experts_start_idx).to(torch.int32)
+    sort_order = torch.argsort(local_expert_ids)
+    sorted_expert_ids = local_expert_ids.index_select(0, sort_order)
+    sorted_pos = local_pos.index_select(0, sort_order)
+
+    mod = _get_sm100_moe_kernels()
+    if mod is not None and indices.is_cuda and topk <= 32:
+        inv_idx = torch.full((num_tokens, topk), -1, dtype=torch.int32, device=indices.device)
+        sorted_token_ids = torch.empty(sorted_pos.size(0), dtype=torch.int32, device=indices.device)
+        mod.moe_build_inv_map_and_token_ids(sorted_pos.contiguous(), inv_idx, sorted_token_ids, int(topk))
+    else:
+        inv_idx = None
+        sorted_token_ids = torch.div(sorted_pos, topk, rounding_mode="floor")
+
+    # Zero-sync histogram via scatter_add_ (torch.bincount triggers a CUDA->CPU sync for max value).
+    tokens_per_expert = torch.zeros(n_local_experts, dtype=torch.int32, device=indices.device)
+    tokens_per_expert.scatter_add_(0, sorted_expert_ids.long(), torch.ones_like(sorted_expert_ids))
+    offs = tokens_per_expert.cumsum(dim=0, dtype=torch.int32)
+    return sorted_token_ids, inv_idx, sorted_pos, tokens_per_expert, offs
 
 
 class _AllGatherConcatVarlenFn(Function):
@@ -738,18 +976,7 @@ def _apply_per_expert_output(
     values: torch.Tensor,
     tokens_per_expert: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Call a ``per_expert_output`` callback of a grouped GEMM expert path.
-
-    Args:
-        per_expert_output: Callback from expert outputs and their per-expert row counts to a tensor of the same shape.
-        values: Expert outputs [routed_tokens, hidden] grouped by local expert in ascending order, or the
-            placeholder row [hidden] or [1, hidden] of a rank that received no tokens.
-        tokens_per_expert: Integer row counts [local_experts] of the segments of ``values``, or ``None`` for the
-            placeholder row, which is computed with the first local expert.
-
-    Returns:
-        The callback's result, with the shape of ``values``.
-    """
+    """Call a ``per_expert_output`` callback of a grouped GEMM expert path."""
     if tokens_per_expert is None:
         one_row = torch.ones(1, dtype=torch.long, device=values.device)
         return per_expert_output(values.reshape(1, -1), one_row).reshape(values.shape)
@@ -790,6 +1017,11 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
         self.use_torch_mm = backend is not None and backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8")
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
+        self.equal_token_counts = bool(getattr(backend, "dispatcher_equal_token_counts", False))
+        _rc = os.environ.get("INKLING2_TORCH_EP_RECOMPUTE_CACHE", "").strip().lower()
+        self.dispatcher_recompute_cache = (
+            _rc if _rc in ("none", "combine", "moe_tail") else getattr(backend, "dispatcher_recompute_cache", "none")
+        )
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
 
@@ -893,7 +1125,6 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for the grouped experts.
@@ -910,10 +1141,6 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 routed expert output after its down projection and before the
                 routing-weighted top-k reduction. The input and output layout is
                 ``[routed_tokens, expert_dim]``.
-            per_expert_output: Optional operation that differs per expert, applied at the same
-                point on the grouped GEMM path. It receives the expert outputs
-                ``[routed_tokens, expert_dim]``, grouped by local expert in ascending order, and
-                the row counts of those groups ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -967,18 +1194,126 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             else None
         )
 
-        # EP variable-length all-gather
+        # EP all-gather / reduce-scatter fast path (Wave 6: zero-copy equal-length AllGather + BF16 ReduceScatter)
+        fast_torch_ep = (
+            ep_size > 1
+            and self.use_torch_mm
+            and not self.config.apply_router_weight_after_down
+            and not self.expert_bias
+            and post_expert_output is None
+            and os.environ.get("INKLING2_FAST_TORCH_EP", "1") != "0"
+        )
+        use_equal_ep = False
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
             local_num_tokens = x.size(0)
-
-            x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
-                x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
-            )
+            if fast_torch_ep:
+                assume_equal = self.equal_token_counts or os.environ.get("INKLING2_EP_EQUAL_TOKENS", "0") == "1"
+                if assume_equal:
+                    use_equal_ep = True
+                else:
+                    local_len_t = torch.tensor([local_num_tokens], device=x.device, dtype=torch.int64)
+                    all_lens_t = torch.empty(ep_size, device=x.device, dtype=torch.int64)
+                    dist.all_gather_into_tensor(all_lens_t, local_len_t, group=ep_group)
+                    gathered_lens = all_lens_t.tolist()
+                    use_equal_ep = all(n == local_num_tokens for n in gathered_lens)
+                if use_equal_ep:
+                    x = _AllGatherEqualFn.apply(x, ep_group)
+                    weights = _AllGatherEqualFn.apply(weights.float(), ep_group)
+                    perm_replay = torch_ep_permute_replay.current()
+                    replayed_perm = None
+                    if perm_replay is not None and perm_replay[1] == "replay":
+                        replayed_perm = perm_replay[0].take()
+                    if replayed_perm is None:
+                        with _disable_current_modes():
+                            # Pack token_mask into indices (-1 for invalid tokens) to eliminate an entire NCCL AllGather.
+                            idx_i32 = indices.to(torch.int32).masked_fill(~token_mask.unsqueeze(-1), -1).contiguous()
+                            idx_all = torch.empty(
+                                (ep_size * local_num_tokens, idx_i32.size(1)),
+                                dtype=torch.int32,
+                                device=indices.device,
+                            )
+                            dist.all_gather_into_tensor(idx_all, idx_i32, group=ep_group)
+                            indices = idx_all
+                            token_mask = None
+                else:
+                    replayed_perm = None
+                    perm_replay = None
+                    x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
+                        x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
+                    )
+            else:
+                replayed_perm = None
+                perm_replay = None
+                x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
+                    x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
+                )
 
         n_local_experts = self.n_routed_experts // ep_size
         experts_start_idx = ep_rank * n_local_experts
         experts_end_idx = experts_start_idx + n_local_experts
+
+        if self.use_torch_mm and use_equal_ep:
+            if replayed_perm is not None:
+                sorted_token_ids, inv_idx, sorted_pos, offs = replayed_perm
+            else:
+                with _disable_current_modes():
+                    sorted_token_ids, inv_idx, sorted_pos, _, offs = _fast_permute_indices_for_grouped_mm(
+                        indices, token_mask, n_local_experts, experts_start_idx
+                    )
+                    if perm_replay is not None and perm_replay[1] == "record":
+                        perm_replay[0].record((sorted_token_ids, inv_idx, sorted_pos, offs))
+            if sorted_pos.numel() > 0:
+                sorted_weights = weights.reshape(-1).index_select(0, sorted_pos)
+            else:
+                sorted_weights = weights.new_empty((0,))
+            cache_combine = self.dispatcher_recompute_cache in ("combine", "moe_tail")
+            defer_down_proj = self.dispatcher_recompute_cache == "moe_tail" and not self.use_mxfp8
+            if sorted_token_ids.numel() > 0:
+                use_sm100_mxfp8_moe = (
+                    os.environ.get("INKLING2_SM100_MXFP8_MOE", "0") == "1"
+                    and not self.use_mxfp8
+                    and inv_idx is not None
+                    and x.is_cuda
+                    and x.dtype == torch.bfloat16
+                    and x.size(1) % 32 == 0
+                    and gate_and_up_projs.size(-1) % 16 == 0
+                )
+                permuted_probs = sorted_weights.unsqueeze(-1)
+                grouped_mm = select_grouped_mm(self.use_mxfp8)
+                if use_sm100_mxfp8_moe:
+                    from nemo_automodel.components.models.inkling2.sm100_mxfp8 import (
+                        SM100MXFP8FusedGatherGateUpFn,
+                        get_sm100_mxfp8_ext,
+                    )
+
+                    if get_sm100_mxfp8_ext() is not None:
+                        output1 = SM100MXFP8FusedGatherGateUpFn.apply(
+                            x, sorted_token_ids, inv_idx, gate_and_up_projs, offs
+                        )
+                    else:
+                        permuted_x = _FusedRowGatherFn.apply(x, sorted_token_ids, inv_idx)
+                        output1 = grouped_mm(permuted_x, gate_and_up_projs, offs)
+                else:
+                    permuted_x = _FusedRowGatherFn.apply(x, sorted_token_ids, inv_idx)
+                    output1 = grouped_mm(permuted_x, gate_and_up_projs, offs)
+                output1 = self.expert_activation_grouped(output1, permuted_probs)
+                if defer_down_proj:
+                    output2 = _DownProjGroupedMM.apply(output1, down_projs, offs)
+                else:
+                    output2 = grouped_mm(output1, down_projs, offs)
+                y_full = _FusedRowScatterAddFn.apply(
+                    output2, sorted_token_ids, inv_idx, x.size(0), input_dtype, cache_combine
+                )
+            else:
+                # Zero local routed tokens: keep autograd edges to x, weights, and expert parameters alive.
+                dummy_x = x[:1] * 0
+                output1 = torch.matmul(dummy_x, gate_and_up_projs[0])
+                output1_ = self.expert_activation_grouped(output1, weights[:1, :1])
+                output2 = torch.matmul(output1_, down_projs[0])
+                y_full = torch.zeros((x.size(0), x.size(1)), dtype=input_dtype, device=x.device)
+                y_full = y_full + output2.to(input_dtype).sum() * 0.0
+            return _ReduceScatterEqualFn.apply(y_full, ep_group, cache_combine)
 
         if self.use_torch_mm:
             y = self._forward_grouped_mm(
@@ -993,11 +1328,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 n_local_experts,
                 experts_start_idx,
                 post_expert_output,
-                per_expert_output,
             )
         else:
-            if per_expert_output is not None:
-                raise ValueError("per_expert_output requires the grouped GEMM expert path")
             y = self._forward_loop(
                 x,
                 weights,
@@ -1112,19 +1444,18 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
     def _forward_grouped_mm(
         self,
-        x: torch.Tensor,
-        token_mask: torch.Tensor,
-        weights: torch.Tensor,
-        indices: torch.Tensor,
-        gate_and_up_projs: torch.Tensor,
-        down_projs: torch.Tensor,
-        gate_up_proj_bias: torch.Tensor | None,
-        down_proj_bias: torch.Tensor | None,
-        n_local_experts: int,
-        experts_start_idx: int,
-        post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
-    ) -> torch.Tensor:
+        x,
+        token_mask,
+        weights,
+        indices,
+        gate_and_up_projs,
+        down_projs,
+        gate_up_proj_bias,
+        down_proj_bias,
+        n_local_experts,
+        experts_start_idx,
+        post_expert_output,
+    ):
         """Grouped GEMM forward path using torch._grouped_mm."""
         (
             sorted_token_ids,
@@ -1188,8 +1519,6 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
 
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
-            if per_expert_output is not None:
-                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
             if self.config.apply_router_weight_after_down:
                 # Chunked custom-autograd multiply (saves the raw inputs only);
@@ -1207,8 +1536,6 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             output2 = torch.matmul(output1_, down_projs[0])
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
-            if per_expert_output is not None:
-                output2 = _apply_per_expert_output(per_expert_output, output2, None)
             if self.config.apply_router_weight_after_down:
                 y[0, 0] += output2[0]
             else:
@@ -1625,7 +1952,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.token_dispatcher = None
         self.expert_activation = get_expert_activation_for_deepep(config)
 
-    def init_token_dispatcher(self, ep_mesh: DeviceMesh, max_num_local_experts: int | None = None) -> None:
+    def init_token_dispatcher(self, ep_mesh: DeviceMesh):
         self.ep_size = ep_mesh.size()
         self.ep_rank = ep_mesh.get_local_rank()
         ep_group = ep_mesh.get_group()
@@ -1666,7 +1993,6 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             config=config,
             ep_group=ep_group,
             hidden_dim=self.config.expert_dim,
-            max_num_local_experts=max_num_local_experts,
         )
         if self.dispatcher_backend == "deepep":
             self._init_deepep_buffer(ep_group)
@@ -1759,7 +2085,6 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         weights: torch.Tensor,
         indices: torch.Tensor,
         post_expert_output: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        per_expert_output: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for the grouped experts.
@@ -1775,9 +2100,6 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             post_expert_output: Optional operation applied to dispatched expert
                 outputs with shape ``[routed_tokens, expert_dim]`` after the
                 down projection and before token combine.
-            per_expert_output: Optional operation that differs per expert, applied at the same
-                point. It receives the dispatched expert outputs ``[routed_tokens, expert_dim]``,
-                grouped by local expert, and the row counts of those groups ``[local_experts]``.
 
         Returns:
             torch.Tensor: Output tensor after expert computation.
@@ -1820,9 +2142,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             # Retain bounded MLP recomputation for biased experts. Bias-free
             # dispatches use whole grouped GEMMs: small row chunks introduce
             # expensive gradient copies and redundant activation recomputation.
-            chunk_applies_router_weight = (
-                self.config.apply_router_weight_after_down and post_expert_output is None and per_expert_output is None
-            )
+            chunk_applies_router_weight = self.config.apply_router_weight_after_down and post_expert_output is None
             if self.expert_bias and not self.use_mxfp8 and gate_up_output_bytes > _EXPERT_MLP_CHUNK_BYTES:
                 output2 = _checkpointed_chunked_expert_mlp(
                     permuted_local_hidden_states,
@@ -1831,7 +2151,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                     self.gate_up_proj_bias.to_local(),
                     self.down_proj_bias.to_local(),
                     tokens_per_expert_gpu,
-                    permuted_probs if post_expert_output is None and per_expert_output is None else activation_probs,
+                    permuted_probs if post_expert_output is None else activation_probs,
                     self.expert_activation,
                     chunk_applies_router_weight,
                 )
@@ -1873,9 +2193,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
                     # moe_tail skips the down projection's GEMM in a recompute whose combine is cached — sound
                     # only while nothing reads that output. A post-expert callback does, and would save an
                     # uninitialised tensor for its own backward, so it keeps the GEMM (review of #4395).
-                    defer_down_proj=self.dispatcher_recompute_cache == "moe_tail"
-                    and post_expert_output is None
-                    and per_expert_output is None,
+                    defer_down_proj=self.dispatcher_recompute_cache == "moe_tail" and post_expert_output is None,
                 )
         else:
             # Preserve the dispatch autograd edge even when this rank receives no
@@ -1895,8 +2213,6 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
 
         if post_expert_output is not None:
             output2 = post_expert_output(output2)
-        if per_expert_output is not None:
-            output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
 
         if self.config.apply_router_weight_after_down and not router_weight_already_applied:
             # HybridEP/DeepEP combine expects the expert activation dtype. Keep
@@ -2016,6 +2332,517 @@ class _ExpertGroupedLinear(GroupedLinear):
 
     def __getattr__(self, name: str) -> torch.Tensor | nn.Module:
         return super().__getattr__(_global_expert_name(name, self.first_expert))
+
+
+
+_OPT_STEP_GEN = 0
+_OPT_STEP_HOOK_REGISTERED = False
+
+
+import weakref
+
+_DEFERRED_W_CACHE_MODULES: list[weakref.ReferenceType] = []
+
+
+def _bump_opt_step_gen(*_args, **_kwargs) -> None:
+    global _OPT_STEP_GEN
+    _OPT_STEP_GEN += 1
+    alive = []
+    for ref in _DEFERRED_W_CACHE_MODULES:
+        mod = ref()
+        if mod is not None:
+            if hasattr(mod, "_deferred_w_cache"):
+                delattr(mod, "_deferred_w_cache")
+            alive.append(ref)
+    _DEFERRED_W_CACHE_MODULES[:] = alive
+
+
+def _get_opt_step_gen() -> int:
+    global _OPT_STEP_HOOK_REGISTERED
+    if not _OPT_STEP_HOOK_REGISTERED:
+        import torch.optim.optimizer as _opt_mod
+
+        _opt_mod.register_optimizer_step_post_hook(_bump_opt_step_gen)
+        _OPT_STEP_HOOK_REGISTERED = True
+    return _OPT_STEP_GEN
+
+
+class _CachedNVFP4GateUpLinear(Function):
+    """Strike #9: NVFP4 pre-quantized gate_up GroupedLinear with AC recompute cache.
+
+    During AC forward (``record`` mode), quantizes ``x_2d`` once with ``rowwise=True, columnwise=True``
+    into an NVFP4 ``GroupedTensor`` (~1.1 GiB vs 2.25 GiB BF16) and records it in
+    :class:`MoEDispatchNVFP4Cache`. During AC recompute (``replay`` mode), reuses the cached
+    ``grouped_x`` directly (skipping both HybridEP dispatch All-to-All and rowwise quantization)
+    and hands it across ``use_reentrant=False`` contexts via ``recorder.push_backward_grouped_x()``.
+    In ``backward``, pops ``grouped_x`` (skipping columnwise quantization for ``wgrad``), runs ``NN``
+    dgrad and contiguous-packed ``NT`` wgrad, and immediately frees ``grouped_x``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        inp: torch.Tensor,
+        m_splits: torch.Tensor,
+        gate_up_linear: nn.Module,
+        compute_dtype: torch.dtype,
+        probs_1d: Optional[torch.Tensor],
+        record_ctx,
+        cached_grouped_x,
+        *weights,
+    ):
+        import transformer_engine_torch as tex
+        from torch.utils._python_dispatch import _disable_current_modes
+        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm_for_grouped_tensor
+        from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
+        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+        fp8 = FP8GlobalStateManager.is_fp8_enabled()
+        ctx.fp8 = fp8
+        ctx.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
+        ctx.gate_up_linear = gate_up_linear
+        ctx.compute_dtype = compute_dtype
+        ctx.inp_shape = tuple(inp.shape)
+        ctx.inp_dtype = inp.dtype
+        ctx._gx_recorder = record_ctx[0] if record_ctx is not None else None
+        ctx.grouped_x = None
+        # Save only m_splits and weights (never the full BF16 inp!) so AC metadata matches and
+        # no redundant 2.25 GiB BF16 buffer is retained across forward -> backward.
+        ctx.save_for_backward(m_splits, *weights)
+
+        out_features, in_features = weights[0].shape
+        N = len(weights)
+        device = inp.device
+        dtype = compute_dtype
+
+        with _disable_current_modes():
+            split_sizes, (base_split_offsets, input_tensor_offsets, output_tensor_offsets) = (
+                tex.splits_to_offsets_multi(
+                    m_splits,
+                    device,
+                    strides=[1, in_features, out_features],
+                    include_leading_zero=[True, True, True],
+                    dtypes=[torch.int64, torch.int64, torch.int64],
+                    bulk_allocate=True,
+                )
+            )
+            with torch.enable_grad():
+                gate_up_linear.init_fp8_metadata(num_gemms=N)
+                in_qs, w_qs, _, _, _, _ = gate_up_linear._get_quantizers()
+
+            if cached_grouped_x is not None:
+                grouped_x = cached_grouped_x
+                # Critical (Red Line #4): under use_reentrant=False, backward runs on ctx_forward,
+                # NOT ctx_recompute, so hand grouped_x across via the shared recorder LIFO stack.
+                if record_ctx is not None:
+                    record_ctx[0].push_backward_grouped_x(grouped_x)
+                else:
+                    ctx.grouped_x = grouped_x
+            else:
+                x_2d = inp.contiguous().view(-1, in_features).to(dtype)
+                in_q = in_qs[0]
+                in_q.set_usage(rowwise=True, columnwise=True)
+                in_q.optimize_for_gemm = True
+                grouped_x = tex.group_quantize(x_2d, in_q, N, split_sizes, tensor_offsets=input_tensor_offsets)
+                _need_record = record_ctx is not None and record_ctx[1] == "record"
+                if not _need_record:
+                    ctx.grouped_x = grouped_x
+
+            cache_key = (_get_opt_step_gen(), weights[0]._version, weights[0].data_ptr(), id(ctx.fp8_recipe), dtype)
+            cached_w = getattr(gate_up_linear, "_deferred_w_cache", None)
+            if cached_w is not None and cached_w[0] == cache_key:
+                weights_for_gemm = cached_w[1]
+            else:
+                weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                    weights,
+                    w_qs,
+                    [None] * N,
+                    num_gemms=N,
+                    single_grouped_weight=False,
+                    with_quantized_compute=True,
+                    columnwise_usage=True,
+                    activation_dtype=dtype,
+                    is_first_microbatch=True,
+                    skip_fp8_weight_update=None,
+                    cache_weight=True,
+                )
+                if not hasattr(gate_up_linear, "_deferred_w_cache_reg"):
+                    gate_up_linear._deferred_w_cache_reg = True
+                    _DEFERRED_W_CACHE_MODULES.append(weakref.ref(gate_up_linear))
+                gate_up_linear._deferred_w_cache = (cache_key, weights_for_gemm)
+
+            out = torch.empty((ctx.inp_shape[0], out_features), device=device, dtype=dtype)
+            grouped_out = _GroupedLinear._make_grouped_tensor(
+                out,
+                num_gemms=N,
+                split_sizes=split_sizes,
+                tensor_offsets=output_tensor_offsets,
+                last_dim=out_features,
+                dtype=dtype,
+            )
+            general_grouped_gemm_for_grouped_tensor(
+                weights_for_gemm,
+                grouped_x,
+                grouped_out,
+                layout="TN",
+                use_split_accumulator=False,
+            )
+            if cached_grouped_x is None and record_ctx is not None and record_ctx[1] == "record":
+                probs_clone = probs_1d.detach().clone() if probs_1d is not None else None
+                record_ctx[0].record((grouped_x, probs_clone, int(x_2d.size(0))))
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        import transformer_engine.pytorch as tep
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm_for_grouped_tensor
+        from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
+
+        saved = ctx.saved_tensors
+        m_splits, weights = saved[0], saved[1:]
+        gate_up_linear = ctx.gate_up_linear
+        N = len(weights)
+        device = grad_output.device
+        out_features, in_features = weights[0].shape
+        dtype = ctx.compute_dtype
+        fp8 = ctx.fp8
+        need_dgrad = ctx.needs_input_grad[0]
+        need_wgrad = any(ctx.needs_input_grad[7:])
+
+        recorder = getattr(ctx, "_gx_recorder", None)
+        grouped_x = recorder.pop_backward_grouped_x() if recorder is not None else None
+        if grouped_x is None:
+            grouped_x = getattr(ctx, "grouped_x", None)
+        ctx._gx_recorder = None
+        ctx.grouped_x = None
+
+        with (tep.autocast(enabled=fp8, recipe=ctx.fp8_recipe) if fp8 else nullcontext()):
+            split_sizes, (base_split_offsets, input_tensor_offsets, output_tensor_offsets) = (
+                tex.splits_to_offsets_multi(
+                    m_splits,
+                    device,
+                    strides=[1, in_features, out_features],
+                    include_leading_zero=[True, True, True],
+                    dtypes=[torch.int64, torch.int64, torch.int64],
+                    bulk_allocate=True,
+                )
+            )
+            dy_2d = grad_output.contiguous().view(-1, out_features).to(dtype)
+            with torch.enable_grad():
+                gate_up_linear.init_fp8_metadata(num_gemms=N)
+                _, w_qs, _, _, _, dy_qs = gate_up_linear._get_quantizers()
+            dy_q = dy_qs[0]
+            dy_q.set_usage(rowwise=need_dgrad, columnwise=need_wgrad)
+            dy_q.optimize_for_gemm = True
+            grouped_dy = tex.group_quantize(dy_2d, dy_q, N, split_sizes, tensor_offsets=output_tensor_offsets)
+
+            dgrad = None
+            if need_dgrad:
+                cache_key = (_get_opt_step_gen(), weights[0]._version, weights[0].data_ptr(), id(ctx.fp8_recipe), dtype)
+                cached_w = getattr(gate_up_linear, "_deferred_w_cache", None)
+                if cached_w is not None and cached_w[0] == cache_key:
+                    weights_for_gemm = cached_w[1]
+                else:
+                    weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                        weights,
+                        w_qs,
+                        [None] * N,
+                        num_gemms=N,
+                        single_grouped_weight=False,
+                        with_quantized_compute=True,
+                        columnwise_usage=True,
+                        activation_dtype=dtype,
+                        is_first_microbatch=True,
+                        skip_fp8_weight_update=None,
+                        cache_weight=True,
+                    )
+                    if not hasattr(gate_up_linear, "_deferred_w_cache_reg"):
+                        gate_up_linear._deferred_w_cache_reg = True
+                        _DEFERRED_W_CACHE_MODULES.append(weakref.ref(gate_up_linear))
+                    gate_up_linear._deferred_w_cache = (cache_key, weights_for_gemm)
+
+                dgrad_buf = torch.empty((ctx.inp_shape[0], in_features), device=device, dtype=dtype)
+                grouped_dgrad = _GroupedLinear._make_grouped_tensor(
+                    dgrad_buf,
+                    num_gemms=N,
+                    split_sizes=split_sizes,
+                    tensor_offsets=input_tensor_offsets,
+                    last_dim=in_features,
+                    dtype=dtype,
+                )
+                general_grouped_gemm_for_grouped_tensor(
+                    weights_for_gemm,
+                    grouped_dy,
+                    grouped_dgrad,
+                    layout="NN",
+                    use_split_accumulator=True,
+                )
+                dgrad = dgrad_buf.view(ctx.inp_shape)
+                if dgrad.dtype != ctx.inp_dtype:
+                    dgrad = dgrad.to(ctx.inp_dtype)
+
+            if need_wgrad:
+                if grouped_x is None:
+                    raise RuntimeError(
+                        "_CachedNVFP4GateUpLinear.backward missing cached grouped_x "
+                        "(check MoEDispatchNVFP4Cache record/replay alignment)"
+                    )
+                # Single contiguous allocation matching TE _GroupedLinear._backward_grouped_tensor
+                # to eliminate N small allocations and allocator fragmentation.
+                wgrad_packed = torch.empty((N, out_features, in_features), device=device, dtype=weights[0].dtype)
+                wgrads = [wgrad_packed[i] for i in range(N)]
+                general_grouped_gemm_for_grouped_tensor(
+                    grouped_x,
+                    grouped_dy,
+                    wgrads,
+                    layout="NT",
+                    use_split_accumulator=True,
+                )
+            else:
+                wgrads = [None] * N
+
+        # Immediately release cached NVFP4 GroupedTensor (~1.1 GiB) right after NT GEMM.
+        del grouped_x
+        return (dgrad, None, None, None, None, None, None, *wgrads)
+
+
+class _DeferredTEGroupedDownLinear(Function):
+    """Skip TE GroupedLinear forward GEMM during AC recompute when HybridEP combine is cached."""
+
+    @staticmethod
+    def forward(ctx, inp: torch.Tensor, m_splits: torch.Tensor, down_linear: nn.Module, compute_dtype: torch.dtype, *weights):
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm_for_grouped_tensor
+        from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
+        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+        fp8 = FP8GlobalStateManager.is_fp8_enabled()
+        ctx.fp8 = fp8
+        ctx.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if fp8 else None
+        ctx.down_linear = down_linear
+        ctx.compute_dtype = compute_dtype
+        ctx.save_for_backward(inp, m_splits, *weights)
+        out_features, in_features = weights[0].shape
+        if hybridep_combine_output_cached():
+            return inp.new_empty((inp.size(0), out_features), dtype=compute_dtype)
+
+        N = len(weights)
+        device = inp.device
+        dtype = compute_dtype
+        split_sizes, (base_split_offsets, input_tensor_offsets, output_tensor_offsets) = tex.splits_to_offsets_multi(
+            m_splits,
+            device,
+            strides=[1, in_features, out_features],
+            include_leading_zero=[True, True, True],
+            dtypes=[torch.int64, torch.int64, torch.int64],
+            bulk_allocate=True,
+        )
+        x_2d = inp.contiguous().view(-1, in_features).to(dtype)
+        if fp8:
+            with torch.enable_grad():
+                down_linear.init_fp8_metadata(num_gemms=N)
+                in_qs, w_qs, _, _, _, _ = down_linear._get_quantizers()
+            in_q = in_qs[0]
+            in_q.set_usage(rowwise=True, columnwise=False)
+            in_q.optimize_for_gemm = True
+            pre_amax = getattr(down_linear, "_precomputed_in_amax", None)
+            down_linear._precomputed_in_amax = None
+            if (
+                pre_amax is not None
+                and hasattr(tex, "nvfp4_group_quantize_with_amax")
+                and ctx.fp8_recipe is not None
+                and "NVFP4" in type(ctx.fp8_recipe).__name__
+            ):
+                grouped_x = tex.nvfp4_group_quantize_with_amax(
+                    x_2d, in_q, N, split_sizes, None, pre_amax, pre_amax, tensor_offsets=input_tensor_offsets
+                )
+            else:
+                grouped_x = tex.group_quantize(x_2d, in_q, N, split_sizes, tensor_offsets=input_tensor_offsets)
+            use_w_cache = ctx.fp8_recipe is not None and "NVFP4" in type(ctx.fp8_recipe).__name__
+            ctx.cached_x_amax = getattr(grouped_x, "amax", None) if use_w_cache else None
+            if use_w_cache:
+                if True:
+                    cache_key = (_get_opt_step_gen(), weights[0]._version, weights[0].data_ptr(), id(ctx.fp8_recipe), dtype)
+                    cached = getattr(down_linear, "_deferred_w_cache", None)
+                    if cached is not None and cached[0] == cache_key:
+                        weights_for_gemm = cached[1]
+                    else:
+                        weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                            weights,
+                            w_qs,
+                            [None] * N,
+                            num_gemms=N,
+                            single_grouped_weight=False,
+                            with_quantized_compute=True,
+                            columnwise_usage=True,
+                            activation_dtype=dtype,
+                            is_first_microbatch=True,
+                            skip_fp8_weight_update=None,
+                            cache_weight=True,
+                        )
+                        if not hasattr(down_linear, "_deferred_w_cache_reg"):
+                            down_linear._deferred_w_cache_reg = True
+                            _DEFERRED_W_CACHE_MODULES.append(weakref.ref(down_linear))
+                        down_linear._deferred_w_cache = (cache_key, weights_for_gemm)
+                else:
+                    weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                        weights,
+                        w_qs,
+                        [None] * N,
+                        num_gemms=N,
+                        single_grouped_weight=False,
+                        with_quantized_compute=True,
+                        columnwise_usage=True,
+                        activation_dtype=dtype,
+                        is_first_microbatch=None,
+                        skip_fp8_weight_update=None,
+                        cache_weight=False,
+                    )
+            else:
+                weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                    weights,
+                    w_qs,
+                    [None] * N,
+                    num_gemms=N,
+                    single_grouped_weight=False,
+                    with_quantized_compute=True,
+                    columnwise_usage=False,
+                    activation_dtype=dtype,
+                    is_first_microbatch=None,
+                    skip_fp8_weight_update=None,
+                    cache_weight=False,
+                )
+        else:
+            grouped_x = _GroupedLinear._make_grouped_tensor(
+                x_2d, num_gemms=N, split_sizes=split_sizes, tensor_offsets=input_tensor_offsets, last_dim=in_features, dtype=dtype
+            )
+            weights_for_gemm = [w.to(dtype) for w in weights]
+        out = torch.empty((x_2d.size(0), out_features), device=device, dtype=dtype)
+        grouped_out = _GroupedLinear._make_grouped_tensor(
+            out, num_gemms=N, split_sizes=split_sizes, tensor_offsets=output_tensor_offsets, last_dim=out_features, dtype=dtype
+        )
+        general_grouped_gemm_for_grouped_tensor(
+            weights_for_gemm,
+            grouped_x,
+            grouped_out,
+            layout="TN",
+            use_split_accumulator=False,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        import transformer_engine.pytorch as tep
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm_for_grouped_tensor
+        from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
+
+        saved = ctx.saved_tensors
+        inp, m_splits, weights = saved[0], saved[1], saved[2:]
+        down_linear = ctx.down_linear
+        N = len(weights)
+        device = inp.device
+        out_features, in_features = weights[0].shape
+        dtype = ctx.compute_dtype
+        fp8 = ctx.fp8
+
+        with (tep.autocast(enabled=fp8, recipe=ctx.fp8_recipe) if fp8 else nullcontext()):
+            split_sizes, (base_split_offsets, input_tensor_offsets, output_tensor_offsets) = tex.splits_to_offsets_multi(
+                m_splits,
+                device,
+                strides=[1, in_features, out_features],
+                include_leading_zero=[True, True, True],
+                dtypes=[torch.int64, torch.int64, torch.int64],
+                bulk_allocate=True,
+            )
+            dy_2d = grad_output.contiguous().view(-1, out_features).to(dtype)
+            x_2d = inp.contiguous().view(-1, in_features).to(dtype)
+            if fp8:
+                with down_linear.prepare_forward(x_2d, num_gemms=N) if False else nullcontext():
+                    pass
+                with torch.enable_grad():
+                    down_linear.init_fp8_metadata(num_gemms=N)
+                    in_qs, w_qs, _, _, _, dy_qs = down_linear._get_quantizers()
+                in_q = in_qs[0]
+                dy_q = dy_qs[0]
+                in_q.set_usage(rowwise=False, columnwise=True)
+                in_q.optimize_for_gemm = True
+                cached_amax = getattr(ctx, "cached_x_amax", None)
+                if (
+                    cached_amax is not None
+                    and not getattr(in_q, "with_rht", True)
+                    and hasattr(tex, "nvfp4_group_quantize_with_amax")
+                    and ctx.fp8_recipe is not None
+                    and "NVFP4" in type(ctx.fp8_recipe).__name__
+                ):
+                    grouped_x = tex.nvfp4_group_quantize_with_amax(
+                        x_2d, in_q, N, split_sizes, None, cached_amax, cached_amax, tensor_offsets=input_tensor_offsets
+                    )
+                else:
+                    grouped_x = tex.group_quantize(x_2d, in_q, N, split_sizes, tensor_offsets=input_tensor_offsets)
+                dy_q.set_usage(rowwise=ctx.needs_input_grad[0], columnwise=True)
+                dy_q.optimize_for_gemm = True
+                grouped_dy = tex.group_quantize(dy_2d, dy_q, N, split_sizes, tensor_offsets=output_tensor_offsets)
+                cache_key = (_get_opt_step_gen(), weights[0]._version, weights[0].data_ptr(), id(ctx.fp8_recipe), dtype)
+                cached = getattr(down_linear, "_deferred_w_cache", None)
+                if cached is not None and cached[0] == cache_key:
+                    weights_for_gemm = cached[1]
+                else:
+                    weights_for_gemm, _ = _GroupedLinear._prepare_weights_for_grouped_tensor_gemm(
+                        weights,
+                        w_qs,
+                        [None] * N,
+                        num_gemms=N,
+                        single_grouped_weight=False,
+                        with_quantized_compute=True,
+                        columnwise_usage=True,
+                        activation_dtype=dtype,
+                        is_first_microbatch=True,
+                        skip_fp8_weight_update=None,
+                        cache_weight=True,
+                    )
+                    if not hasattr(down_linear, "_deferred_w_cache_reg"):
+                        down_linear._deferred_w_cache_reg = True
+                        _DEFERRED_W_CACHE_MODULES.append(weakref.ref(down_linear))
+                    down_linear._deferred_w_cache = (cache_key, weights_for_gemm)
+            else:
+                grouped_x = _GroupedLinear._make_grouped_tensor(
+                    x_2d, num_gemms=N, split_sizes=split_sizes, tensor_offsets=input_tensor_offsets, last_dim=in_features, dtype=dtype
+                )
+                grouped_dy = _GroupedLinear._make_grouped_tensor(
+                    dy_2d, num_gemms=N, split_sizes=split_sizes, tensor_offsets=output_tensor_offsets, last_dim=out_features, dtype=dtype
+                )
+                weights_for_gemm = [w.to(dtype) for w in weights]
+
+            dgrad = None
+            if ctx.needs_input_grad[0]:
+                dgrad_buf = torch.empty((x_2d.size(0), in_features), device=device, dtype=dtype)
+                grouped_dgrad = _GroupedLinear._make_grouped_tensor(
+                    dgrad_buf, num_gemms=N, split_sizes=split_sizes, tensor_offsets=input_tensor_offsets, last_dim=in_features, dtype=dtype
+                )
+                general_grouped_gemm_for_grouped_tensor(
+                    weights_for_gemm,
+                    grouped_dy,
+                    grouped_dgrad,
+                    layout="NN",
+                    use_split_accumulator=True,
+                )
+                dgrad = dgrad_buf.view_as(inp)
+
+            if any(ctx.needs_input_grad[4:]):
+                wgrads = [torch.empty((out_features, in_features), device=device, dtype=weights[0].dtype) for _ in range(N)]
+                general_grouped_gemm_for_grouped_tensor(
+                    grouped_x,
+                    grouped_dy,
+                    wgrads,
+                    layout="NT",
+                    use_split_accumulator=True,
+                )
+            else:
+                wgrads = [None] * N
+
+        return (dgrad, None, None, None, *wgrads)
 
 
 class GroupedExpertsTE(nn.Module):
@@ -2152,6 +2979,8 @@ class GroupedExpertsTE(nn.Module):
                 named ``weight{first_expert + i}`` and ``bias{first_expert + i}``.
         """
         grouped_linear_kwargs = {"use_grouped_tensor": True} if self.use_grouped_tensor else {}
+        import os as _os
+        _save_orig_in = self.use_grouped_tensor and _os.environ.get("INKLING2_SAVE_ORIG_INPUT", "1") == "1"
         gate_up_out_features = self.config.moe_inter_dim * 2 if self.is_gated else self.config.moe_inter_dim
 
         # Create both projections on meta for the current local expert count.
@@ -2163,6 +2992,7 @@ class GroupedExpertsTE(nn.Module):
             bias=self.expert_bias,
             params_dtype=self.config.dtype,
             device="meta",
+            **({"save_original_input": True} if _save_orig_in else {}),
             **grouped_linear_kwargs,
         )
         # down_linear: [moe_inter_dim] -> [dim]
@@ -2401,9 +3231,19 @@ class GroupedExpertsTE(nn.Module):
             else:
                 missing_keys.append(down_bias_key)
 
-    def init_token_dispatcher(
-        self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None, max_num_local_experts: int | None = None
-    ) -> None:
+    def _hybridep_pad_multiple(self) -> int | None:
+        """Return native HybridEP 128-row expert padding multiple (Strike #3A) when active."""
+        import os
+
+        if (
+            self.dispatcher_backend == "hybridep"
+            and self.use_grouped_tensor
+            and os.environ.get("INKLING2_HYBRIDEP_NATIVE_PAD", "1") != "0"
+        ):
+            return 128
+        return None
+
+    def init_token_dispatcher(self, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None):
         """
         Initialize the token dispatcher for expert parallelism.
 
@@ -2411,8 +3251,6 @@ class GroupedExpertsTE(nn.Module):
 
         Args:
             ep_mesh: Device mesh for expert parallelism.
-            moe_mesh: Full MoE mesh, when it differs from ``ep_mesh``.
-            max_num_local_experts: Largest per-rank expert count over the MoE layers of this process.
         """
         from nemo_automodel.components.models.common.utils import _patch_te_modules
 
@@ -2457,6 +3295,7 @@ class GroupedExpertsTE(nn.Module):
             moe_hybridep_max_tokens_per_rank=self.dispatcher_hybridep_max_tokens_per_rank,
             moe_hybridep_recompute_cache=self.dispatcher_recompute_cache,
             moe_benchmark_static_routing=self.static_routing,
+            moe_router_expert_pad_multiple=self._hybridep_pad_multiple(),
         )
 
         local_expert_indices = [local_expert_indices_offset + i for i in range(self.num_local_experts)]
@@ -2467,7 +3306,6 @@ class GroupedExpertsTE(nn.Module):
             config=token_dispatcher_config,
             ep_group=ep_mesh.get_group(),
             hidden_dim=self.config.expert_dim,
-            max_num_local_experts=max_num_local_experts,
         )
 
     def get_pipeline_runtime_initializers(self) -> tuple[HybridEPPipelineRuntimeInitializer, ...]:
@@ -2511,7 +3349,15 @@ class GroupedExpertsTE(nn.Module):
             f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
         )
 
-        indices = indices.masked_fill(~token_mask.unsqueeze(-1), -1)
+        rank_log2phy = getattr(self, "_eplb_rank_log2phy", None)
+        if rank_log2phy is not None:
+            valid = token_mask.unsqueeze(-1) & (indices >= 0)
+            mapped = rank_log2phy[indices.clamp(min=0)]
+            if mapped.dtype != indices.dtype:
+                mapped = mapped.to(indices.dtype)
+            indices = torch.where(valid, mapped, -1)
+        else:
+            indices = indices.masked_fill(~token_mask.unsqueeze(-1), -1)
 
         (permuted_local_hidden_states, tokens_per_expert, permuted_probs) = self.token_dispatcher.token_permutation2(
             hidden_states=x,
@@ -2556,8 +3402,8 @@ class GroupedExpertsTE(nn.Module):
         actual_m_splits = None
         unpadding = self.fp8_unpadding
         if recipe is not None:
-            actual_m_splits = m_splits
             padding = self.fp8_padding
+            pad_align = 16
             if self.use_grouped_tensor and (recipe.mxfp8() or recipe.float8_block_scaling()):
                 # Native MXFP8 and FP8 block scaling require 128-row segments;
                 # the legacy MXFP8 padding defaults to 32. Keep separate modules
@@ -2566,17 +3412,37 @@ class GroupedExpertsTE(nn.Module):
                 assert self.native_fp8_padding is not None and self.native_fp8_unpadding is not None
                 padding = self.native_fp8_padding
                 unpadding = self.native_fp8_unpadding
-            permuted_local_hidden_states, m_splits = padding(permuted_local_hidden_states, m_splits)
-            permuted_probs, _ = padding(permuted_probs, actual_m_splits)
+                pad_align = 128
+            elif recipe.mxfp8() or recipe.float8_block_scaling():
+                pad_align = 32
+            if any(s % pad_align != 0 for s in m_splits):
+                actual_m_splits = m_splits
+                permuted_local_hidden_states, m_splits = padding(permuted_local_hidden_states, m_splits)
+                permuted_probs, _ = padding(permuted_probs, actual_m_splits)
+
+        nvfp4_replay = moe_dispatch_nvfp4_replay.current()
+        _nvfp4_recorded = False
 
         if sum(m_splits) > 0:
             # The native grouped-tensor API consumes device-side int64 split sizes.
             # Keep the host list for padding, unpadding, and the legacy TE path.
-            grouped_m_splits = (
-                torch.tensor(m_splits, device=permuted_local_hidden_states.device, dtype=torch.int64)
-                if self.use_grouped_tensor
-                else m_splits
-            )
+            if self.use_grouped_tensor:
+                m_key = tuple(m_splits)
+                with _disable_current_modes():
+                    cached_gms = getattr(self, "_cached_grouped_m_splits", None)
+                    if cached_gms is not None and cached_gms[0] == m_key and cached_gms[1].device == permuted_local_hidden_states.device:
+                        grouped_m_splits = cached_gms[1]
+                    else:
+                        # Use pinned host buffer + non_blocking HtoD to avoid synchronous pageable H2D stall.
+                        pin = getattr(self, "_pinned_m_splits", None)
+                        if pin is None or pin.numel() != len(m_splits):
+                            pin = torch.empty(len(m_splits), dtype=torch.int64, pin_memory=True)
+                            self._pinned_m_splits = pin
+                        pin.copy_(torch.tensor(m_splits, dtype=torch.int64))
+                        grouped_m_splits = pin.to(device=permuted_local_hidden_states.device, non_blocking=True)
+                        self._cached_grouped_m_splits = (m_key, grouped_m_splits)
+            else:
+                grouped_m_splits = m_splits
             # No FSDP mixed-precision wrapper casts EP-local experts when ep_shard is 1, so
             # FP32 master weights meet BF16 dispatched tokens here. TE accepts parameters
             # in another dtype only under torch.autocast, which casts them per GEMM like
@@ -2587,11 +3453,108 @@ class GroupedExpertsTE(nn.Module):
                 and not torch.is_autocast_enabled("cuda")
                 else nullcontext()
             )
-            with cast_weights:
-                output1 = self.gate_up_linear(permuted_local_hidden_states, grouped_m_splits)
+            _is_nvfp4 = recipe is not None and "NVFP4" in type(recipe).__name__
+            _can_cache_gate_up = (
+                nvfp4_replay is not None
+                and _is_nvfp4
+                and self.use_grouped_tensor
+                and not self.expert_bias
+                and actual_m_splits is None
+                and hasattr(self.gate_up_linear, "weight0")
+            )
+            _cached_gx = (
+                nvfp4_replay[0].consume_pending_grouped_x()
+                if (nvfp4_replay is not None and nvfp4_replay[1] == "replay")
+                else None
+            )
+            _use_cached_gate_up = False
+            if _can_cache_gate_up:
+                if nvfp4_replay[1] == "replay":
+                    _use_cached_gate_up = _cached_gx is not None
+                elif nvfp4_replay[1] == "record":
+                    _use_cached_gate_up = should_record_moe_dispatch_nvfp4()
+
+            if _use_cached_gate_up:
+                output1 = _CachedNVFP4GateUpLinear.apply(
+                    permuted_local_hidden_states,
+                    grouped_m_splits,
+                    self.gate_up_linear,
+                    compute_dtype,
+                    router_probs.squeeze(-1) if nvfp4_replay[1] == "record" else None,
+                    nvfp4_replay,
+                    _cached_gx,
+                    *[getattr(self.gate_up_linear, f"weight{i}") for i in range(self.gate_up_linear.num_gemms)],
+                )
+                if nvfp4_replay[1] == "record":
+                    _nvfp4_recorded = True
+            else:
+                is_first_mb = None
+                if _is_nvfp4 and self.use_grouped_tensor and hasattr(self.gate_up_linear, "weight0"):
+                    w0 = self.gate_up_linear.weight0
+                    w0_key = (_get_opt_step_gen(), w0._version, w0.data_ptr(), id(recipe))
+                    if getattr(self.gate_up_linear, "_cached_q_ver", None) != w0_key:
+                        self.gate_up_linear._cached_q_ver = w0_key
+                        is_first_mb = True
+                    else:
+                        is_first_mb = False
+                with cast_weights:
+                    output1 = self.gate_up_linear(
+                        permuted_local_hidden_states, grouped_m_splits, is_first_microbatch=is_first_mb
+                    )
+            _use_deferred_down = (
+                self.dispatcher_recompute_cache == "moe_tail"
+                and post_expert_output is None
+                and not self.expert_bias
+                and self.use_grouped_tensor
+            )
+            _pre_amax = None
+            if (
+                _use_deferred_down
+                and recipe is not None
+                and "NVFP4" in type(recipe).__name__
+                and not hybridep_combine_output_cached()
+                and output1.is_cuda
+                and output1.dtype == torch.bfloat16
+                and __import__("os").environ.get("INKLING2_FUSED_SWIGLU_AMAX", "1") == "1"
+            ):
+                try:
+                    from nemo_automodel.components.models.inkling2.triton_activation import request_next_swiglu_amax
+
+                    _n_exp = self.down_linear.num_gemms
+                    with _disable_current_modes():
+                        _cached_roffs = getattr(self, "_cached_roffs", None)
+                        if _cached_roffs is not None and _cached_roffs[0] == m_key and _cached_roffs[1].device == output1.device:
+                            _roffs = _cached_roffs[1]
+                        else:
+                            _roffs = torch.empty(_n_exp + 1, device=output1.device, dtype=torch.int64)
+                            _roffs[0] = 0
+                            torch.cumsum(
+                                grouped_m_splits if isinstance(grouped_m_splits, torch.Tensor) else torch.as_tensor(grouped_m_splits, device=output1.device, dtype=torch.int64),
+                                dim=0,
+                                out=_roffs[1:],
+                            )
+                            self._cached_roffs = (m_key, _roffs)
+                        _pre_amax = torch.zeros(_n_exp, device=output1.device, dtype=torch.float32)
+                    request_next_swiglu_amax(_pre_amax, _roffs)
+                except Exception:
+                    _pre_amax = None
             output1 = self.expert_activation(output1, permuted_probs)
-            with cast_weights:
-                output2 = self.down_linear(output1, grouped_m_splits)
+            if _pre_amax is not None:
+                from nemo_automodel.components.models.inkling2.triton_activation import consume_next_swiglu_amax
+                # If SwiGLU did not consume it (e.g. non-inkling2 activation), discard it safely!
+                if consume_next_swiglu_amax() is None:
+                    self.down_linear._precomputed_in_amax = _pre_amax
+            if _use_deferred_down:
+                output2 = _DeferredTEGroupedDownLinear.apply(
+                    output1,
+                    grouped_m_splits,
+                    self.down_linear,
+                    compute_dtype,
+                    *[getattr(self.down_linear, f"weight{i}") for i in range(self.down_linear.num_gemms)],
+                )
+            else:
+                with cast_weights:
+                    output2 = self.down_linear(output1, grouped_m_splits)
             # The down-projection bias must be weighted by the per-token routing probability
             # (permuted_probs), matching GroupedExperts ("expert_out + down_bias * w") and
             # GroupedExpertsDeepEP ("_apply_bias(output2, down_bias, ..., permuted_probs)").
@@ -2637,6 +3600,10 @@ class GroupedExpertsTE(nn.Module):
                             all_expert_dependency + local_parameter.reshape(-1)[0].to(output2.dtype) * 0
                         )
             output2 = output2 + all_expert_dependency
+
+        if nvfp4_replay is not None and nvfp4_replay[1] == "record" and not _nvfp4_recorded:
+            # Keep record/replay queues strictly 1:1 aligned when this visit was not cached.
+            nvfp4_replay[0].record(None)
 
         if fp8_active and actual_m_splits is not None:
             output2 = unpadding(output2, actual_m_splits)

@@ -635,6 +635,12 @@ class FinetuneRecipeForVLM(BaseRecipe):
         capability_model = model.parts[0] if isinstance(model, AutoPipeline) else model
         _validate_cp_vision_frame_sharding_support(capability_model, self.cp_vision_frame_sharding)
         apply_te_patches()
+        import os
+
+        if os.environ.get("INKLING2_EPLB_PLAN"):
+            from nemo_automodel.components.models.inkling2.eplb import apply_static_eplb_permutation
+
+            apply_static_eplb_permutation(capability_model)
         optimizer = self.cfg.optimizer.build(model, device_mesh=self.device_mesh, is_peft=self.peft_config is not None)
         allow_megatron_fsdp_sharding = getattr(self.cfg.optimizer, "supports_megatron_fsdp_sharding", True)
         self.optimizer = shard_optimizers_for_megatron_fsdp(
@@ -659,6 +665,14 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         # Loss-function capability check
         self.loss_fn = _maybe_downgrade_loss_fn(self.loss_fn, self.model_parts[0], self.pp is not None)
+
+        # Extract the TE quantization config (te_fp8 or te_nvfp4) from model backend
+        self.te_quantization = (
+            self.model_parts[0].backend.te_quantization if hasattr(self.model_parts[0], "backend") else None
+        )
+        if self.te_quantization is not None:
+            for part in self.model_parts:
+                self.te_quantization.exclude_modules(part)
 
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()

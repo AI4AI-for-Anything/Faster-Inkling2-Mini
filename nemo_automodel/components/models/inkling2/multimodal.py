@@ -14,7 +14,6 @@
 
 """Image/text entry point sharing Inkling2's native decoder and checkpoint loader."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -22,10 +21,8 @@ from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.moe.config import MoEConfig
 
 from .config import Inkling2Config, Inkling2TextConfig, resolve_quantization_config
-from .layers import MoEOverrideValue
 from .model import Inkling2ForCausalLM
 from .state_dict_adapter import Inkling2StateDictAdapter
 from .vision import Inkling2VisionEncoder
@@ -57,10 +54,9 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         config: Inkling2Config,
         *,
         backend: BackendConfig | None = None,
-        moe_config: MoEConfig | None = None,
-        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
         revision: str | None = None,
         logits_dtype: torch.dtype = torch.float32,
+        reuse_attention_on_recompute: bool | None = None,
     ) -> None:
         """Build the decoder and vision encoder from the released configuration.
 
@@ -68,41 +64,38 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             config: Released image/text configuration; the sidecar declaration is resolved
                 on it before the text decoder is built from its text configuration.
             backend: Kernel selection shared with the text decoder.
-            moe_config: Optional explicit MoE configuration; mutually exclusive with ``moe_overrides``.
-            moe_overrides: Optional field overrides merged into Inkling2's default ``MoEConfig``.
             revision: Resolved Hub revision of the checkpoint, for the sidecar read.
             logits_dtype: Dtype of the returned logits, FP32 by default; the projection, softcap and
                 padded-vocabulary mask run in FP32 before the cast.
         """
+        if reuse_attention_on_recompute is not None:
+            config.reuse_attention_on_recompute = bool(reuse_attention_on_recompute)
         resolve_quantization_config(config, revision=revision)
-        super().__init__(
-            config.text_config,
-            backend=backend,
-            moe_config=moe_config,
-            moe_overrides=moe_overrides,
-            logits_dtype=logits_dtype,
-        )
+        super().__init__(config.text_config, backend=backend, logits_dtype=logits_dtype)
         self.config = config
         assert self.embed_tokens is not None
         self.visual = Inkling2VisionEncoder(
             config.vision_config, config.text_config.hidden_size, dtype=self.embed_tokens.weight.dtype
         )
         if self.backend.enable_hf_state_dict_adapter:
-            self.state_dict_adapter = Inkling2StateDictAdapter(config)
+            split_kv_layers = frozenset(
+                int(idx) for idx, layer in self.layers.items() if getattr(layer.attn, "split_kv", False)
+            )
+            self.state_dict_adapter = Inkling2StateDictAdapter(
+                config,
+                experts_are_copies=(self.backend.experts == "te"),
+                qkvr_row_align=(32 if self.backend.linear == "te" else 8),
+                split_kv_layers=split_kv_layers,
+            )
 
     @classmethod
     def from_config(
-        cls,
-        config: Inkling2Config | Inkling2TextConfig,
-        *,
-        backend: BackendConfig | None = None,
-        moe_config: MoEConfig | None = None,
-        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
+        cls, config: Inkling2Config | Inkling2TextConfig, *, backend: BackendConfig | None = None
     ) -> "Inkling2ForConditionalGeneration":
         """Construct the registered multimodal architecture."""
         if not isinstance(config, Inkling2Config):
             raise TypeError("Inkling2 image/text construction requires Inkling2Config")
-        return cls(config, backend=backend, moe_config=moe_config, moe_overrides=moe_overrides)
+        return cls(config, backend=backend)
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -145,6 +138,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        seq_lens_padded: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | CausalLMOutputWithPast:
@@ -186,6 +181,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 position_ids=position_ids,
+                seq_lens=seq_lens,
+                seq_lens_padded=seq_lens_padded,
                 logits_to_keep=logits_to_keep,
                 output_hidden_states=output_hidden_states,
             )
@@ -267,6 +264,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             attention_mask=attention_mask,
             padding_mask=padding_mask,
             position_ids=position_ids,
+            seq_lens=seq_lens,
+            seq_lens_padded=seq_lens_padded,
             logits_to_keep=logits_to_keep,
             output_hidden_states=output_hidden_states,
         )

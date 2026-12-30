@@ -1,0 +1,1092 @@
+# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Neat packing for VLM (vision-language model) pre-tokenized datasets.
+
+Packing is split into two phases:
+
+1. **Plan** (instant) — scan raw dataset for estimated token lengths,
+   run ``greedy_knapsack`` to assign samples to bins.  No tokenization,
+   no media loading.
+2. **Materialize** (lazy, in ``__getitem__``) — when the DataLoader
+   requests pack *k*, load + tokenize + shift + concat the samples
+   assigned to bin *k*.  Runs in DataLoader worker processes, fully
+   parallel.
+
+This keeps the packing setup O(N) and lightweight, while the expensive
+tokenization + media loading is distributed across ``num_workers``.
+"""
+
+from __future__ import annotations
+
+import inspect
+import io
+import logging
+import os
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
+
+import torch
+import torch.utils.data
+from datasets import Dataset as HfDataset
+from PIL import Image
+
+from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
+from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
+
+if TYPE_CHECKING:
+    from transformers import ProcessorMixin
+
+    from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper
+
+from nemo_automodel.components.datasets.llm.neat_packing import (
+    greedy_knapsack,
+)
+from nemo_automodel.components.datasets.vlm.samplers import (
+    LengthGroupedSampler,
+    _smart_resize_image,
+    _smart_resize_video,
+)
+
+logger = logging.getLogger(__name__)
+
+MEDIA_KEYS = (
+    "image_grid_hws",
+    "pixel_values",
+    "patch_pixel_values",
+    "num_patches",
+    "image_grid_thw",
+    "image_position_ids",
+    "image_sizes",
+    "pixel_values_videos",
+    "video_grid_thw",
+    "second_per_grid_ts",
+)
+
+# ---------------------------------------------------------------------------
+# Visual-token-balanced greedy knapsack
+# ---------------------------------------------------------------------------
+
+
+def greedy_knapsack_vt_balanced(
+    lengths: list[int],
+    max_length: int,
+    visual_tokens: list[int],
+) -> list[list[int]]:
+    """Pack samples with standard FFD, then interleave bins by VT for balance.
+
+    Uses the standard greedy knapsack (FFD) for optimal packing efficiency,
+    then reorders bins so that consecutive packs have similar visual token
+    counts.  This ensures data-parallel ranks in the same training step
+    process packs with comparable VIT workload, reducing straggler effects.
+
+    Args:
+        lengths: Total token length (text + media) per sample.
+        max_length: Maximum capacity per pack.
+        visual_tokens: Number of media tokens per sample.
+
+    Returns:
+        A list of bins, where each bin is a list of sample indices.
+    """
+    t0 = time.perf_counter()
+
+    # Phase 1: Standard FFD packing (same as greedy_knapsack)
+    bins = greedy_knapsack(lengths, max_length)
+
+    t1 = time.perf_counter()
+    logger.info(
+        "  VT-balanced knapsack: FFD packed %d samples -> %d bins in %.1fs",
+        len(lengths),
+        len(bins),
+        t1 - t0,
+    )
+
+    # Phase 2: Sort bins by VT sum so consecutive packs have similar VT.
+    # With DistributedSampler (sequential partitioning), ranks in the same
+    # training step get consecutive packs.  Sorting ensures those packs
+    # have similar VIT workload, reducing straggler effects.
+    vt_sums = [sum(visual_tokens[i] for i in b) for b in bins]
+    sorted_idx = sorted(range(len(bins)), key=lambda i: vt_sums[i])
+    result = [bins[i] for i in sorted_idx]
+
+    # Log VT balance statistics
+    if result:
+        import statistics
+
+        vt_sums_sorted = [vt_sums[i] for i in sorted_idx]
+        vt_mean = statistics.mean(vt_sums_sorted)
+        vt_std = statistics.stdev(vt_sums_sorted) if len(vt_sums_sorted) > 1 else 0
+        vt_min = min(vt_sums_sorted)
+        vt_max = max(vt_sums_sorted)
+        logger.info(
+            "  VT balance: %d packs | VT per pack: mean=%.0f, std=%.0f, min=%d, max=%d, ratio=%.1fx",
+            len(result),
+            vt_mean,
+            vt_std,
+            vt_min,
+            vt_max,
+            vt_max / max(vt_min, 1),
+        )
+        # Log consecutive-pair balance (simulates DP=2 scenario)
+        if len(vt_sums_sorted) > 1:
+            pair_diffs = [abs(vt_sums_sorted[i] - vt_sums_sorted[i + 1]) for i in range(0, len(vt_sums_sorted) - 1, 2)]
+            logger.info(
+                "  VT consecutive-pair diff: mean=%.0f, max=%d (lower=better DP balance)",
+                statistics.mean(pair_diffs),
+                max(pair_diffs),
+            )
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Length estimation (no tokenization, no media loading)
+# ---------------------------------------------------------------------------
+
+
+_FALLBACK_MEDIA_TOKENS = 500
+
+
+class _SampleLengthEstimate(NamedTuple):
+    """Estimated token counts for one raw sample.
+
+    Attributes:
+        total_tokens: Text plus media tokens.
+        media_tokens: Image and video tokens.
+        unsized_media: Media items counted as ``_FALLBACK_MEDIA_TOKENS`` because their size is unknown
+            or the processor cannot count tokens for it.
+    """
+
+    total_tokens: int
+    media_tokens: int
+    unsized_media: int
+
+
+def _image_height_width(
+    image: Image.Image | io.BytesIO | bytes | str | dict[str, bytes | str | None] | None,
+) -> tuple[int, int] | None:
+    """Read the ``(height, width)`` of a conversation image without decoding its pixels.
+
+    Handles the forms VLM datasets put in conversations: PIL images (including lazy
+    ``Image.open`` handles), raw bytes, ``Image(decode=False)`` ``{"bytes", "path"}``
+    dicts and local file paths. Returns ``None`` when the size cannot be read locally,
+    for example for URLs or unreadable files.
+    """
+    if isinstance(image, dict):
+        image = image.get("bytes") or image.get("path")
+    if isinstance(image, Image.Image):
+        width, height = image.size
+        return height, width
+    if isinstance(image, bytes):
+        image = io.BytesIO(image)
+    elif not (isinstance(image, str) and os.path.isfile(image)):
+        return None
+    try:
+        with Image.open(image) as opened:
+            width, height = opened.size
+    except (OSError, ValueError, Image.DecompressionBombError):
+        # Some Pillow parsers raise ValueError for a malformed header, e.g. a non-numeric PPM width.
+        return None
+    return height, width
+
+
+def _estimate_image_tokens(img_meta, image_cfg: dict) -> int:
+    """Estimate token count for one image from its ``[height, width]`` metadata."""
+    height, width = int(img_meta[0]), int(img_meta[1])
+    resized_h, resized_w = _smart_resize_image(
+        height,
+        width,
+        factor=image_cfg["factor"],
+        min_pixels=image_cfg["min_pixels"],
+        max_pixels=image_cfg["max_pixels"],
+    )
+    merge_length = image_cfg["merge_size"] ** 2
+    return (resized_h // image_cfg["patch_size"]) * (resized_w // image_cfg["patch_size"]) // merge_length
+
+
+def _estimate_video_tokens(vid_meta, video_cfg: dict) -> int:
+    """Estimate token count for one video from its
+    ``[total_frames, height, width, fps, duration]`` metadata.
+    """
+    total_frames = int(vid_meta[0])
+    height = int(vid_meta[1])
+    width = int(vid_meta[2])
+    fps = float(vid_meta[3])
+    duration = float(vid_meta[4])
+
+    if total_frames == 0 and fps > 0:
+        total_frames = int(duration * fps)
+
+    if fps > 0:
+        nframes = max(1, int(total_frames / fps * video_cfg["fps"]))
+    else:
+        nframes = max(1, int(duration * video_cfg["fps"]))
+
+    nframes = min(total_frames, video_cfg["max_frames"], nframes)
+    nframes = max(video_cfg["min_frames"], nframes)
+
+    tp = video_cfg["temporal_patch_size"]
+    if nframes % tp != 0:
+        nframes = ((nframes + tp - 1) // tp) * tp
+
+    resized_h, resized_w = _smart_resize_video(
+        nframes,
+        height,
+        width,
+        temporal_factor=tp,
+        factor=video_cfg["factor"],
+        min_pixels=video_cfg["min_pixels"],
+        max_pixels=video_cfg["max_pixels"],
+    )
+    grid_t = nframes // tp
+    merge_length = video_cfg["merge_size"] ** 2
+    return grid_t * (resized_h // video_cfg["patch_size"]) * (resized_w // video_cfg["patch_size"]) // merge_length
+
+
+def _image_token_counter(processor) -> Callable[[int, int], int | None] | None:
+    """Return ``(height, width) -> image tokens`` from the processor, or ``None`` when it cannot count them.
+
+    Uses ``_get_num_multimodal_tokens``, the per-image token count that Hugging Face
+    VLM processors expose for serving engines, so each processor applies its own
+    resize, patching and token merging. The counter returns ``None`` for an image
+    without pixels and for a size the processor rejects, such as an aspect ratio
+    above Qwen's limit of 200. Processing that image fails again at tokenization,
+    where ``PreTokenizedDatasetWrapper`` replaces the sample.
+    """
+    get_num_multimodal_tokens = getattr(processor, "_get_num_multimodal_tokens", None)
+    if get_num_multimodal_tokens is None:
+        return None
+
+    def count_image_tokens(height: int, width: int) -> int | None:
+        if height < 1 or width < 1:
+            return None
+        try:
+            return get_num_multimodal_tokens(image_sizes=[(height, width)]).num_image_tokens[0]
+        except ValueError:
+            return None
+
+    return count_image_tokens
+
+
+def _estimate_sample_length(
+    example: dict,
+    image_cfg: dict | None = None,
+    video_cfg: dict | None = None,
+    count_image_tokens: Callable[[int, int], int | None] | None = None,
+) -> _SampleLengthEstimate:
+    """Estimate token count from raw conversation without tokenization.
+
+    Uses pre-computed ``_text_tokens`` (from ``precompute_tokens.py``) when
+    available, otherwise falls back to ``chars // 3``.  Media tokens are
+    estimated via ``smart_resize`` from ``mm_inputs_meta`` sizes when processor
+    configs are provided. Without metadata, images are sized from their pixels
+    and ``count_image_tokens(height, width)`` converts each size to tokens.
+    Media whose size is unknown or that the counter returns ``None`` for, and all
+    media without a counter, count as ``_FALLBACK_MEDIA_TOKENS``.
+    """
+    # Text tokens
+    precomputed = example.get("_text_tokens")
+    if precomputed is not None:
+        text_tokens = int(precomputed)
+    else:
+        total_chars = 0
+        for msg in example.get("conversation", []):
+            content = msg.get("content", [])
+            if isinstance(content, str):
+                total_chars += len(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        total_chars += len(item.get("text", ""))
+        text_tokens = total_chars // 3
+
+    # Media tokens
+    media_items = []
+    for msg in example.get("conversation", []):
+        content = msg.get("content", [])
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") in ("image", "video"):
+                    media_items.append(item)
+
+    unsized_media = 0
+    mm_meta = example.get("mm_inputs_meta")
+    if mm_meta is not None and (image_cfg is not None or video_cfg is not None):
+        media_tokens = 0
+        images_meta = mm_meta.get("images_meta")
+        if images_meta and image_cfg is not None:
+            for img_meta in images_meta:
+                if img_meta is not None:
+                    media_tokens += _estimate_image_tokens(img_meta, image_cfg)
+
+        videos_meta = mm_meta.get("videos_meta")
+        if videos_meta and video_cfg is not None:
+            for vid_meta in videos_meta:
+                if vid_meta is not None:
+                    media_tokens += _estimate_video_tokens(vid_meta, video_cfg)
+    else:
+        media_tokens = 0
+        for item in media_items:
+            image_tokens = None
+            if item["type"] == "image" and count_image_tokens is not None:
+                size = _image_height_width(item.get("image"))
+                if size is not None:
+                    image_tokens = count_image_tokens(*size)
+            if image_tokens is None:
+                media_tokens += _FALLBACK_MEDIA_TOKENS
+                unsized_media += 1
+            else:
+                media_tokens += image_tokens
+
+    return _SampleLengthEstimate(text_tokens + media_tokens, media_tokens, unsized_media)
+
+
+# ---------------------------------------------------------------------------
+# Per-sample helpers (called inside __getitem__, in worker processes)
+# ---------------------------------------------------------------------------
+
+
+def _compute_mrope_position_ids(
+    sample: dict,
+    get_rope_index: Callable,
+) -> torch.Tensor | None:
+    """Compute mRoPE 3D position IDs for a single sample.
+
+    Args:
+        sample: Pretokenized sample dict holding ``input_ids`` of shape ``[seq]``
+            (or ``[1, seq]``) plus optional ``image_grid_thw``/``video_grid_thw``/
+            ``attention_mask``/``mm_token_type_ids`` tensors mirroring it.
+        get_rope_index: Bound ``model.get_rope_index`` callable. When its
+            signature requires ``mm_token_type_ids`` and the sample lacks it, the
+            tensor is rebuilt from the bound model config's image/video token ids.
+
+    Returns:
+        Position ids of shape ``[3, seq_len]``, or ``None`` if not applicable.
+    """
+    try:
+        sig = inspect.signature(get_rope_index)
+    except (ValueError, TypeError):
+        return None
+
+    if "input_ids" not in sig.parameters:
+        return None
+
+    input_ids = sample["input_ids"]
+    if isinstance(input_ids, torch.Tensor) and input_ids.ndim == 1:
+        input_ids = input_ids.unsqueeze(0)
+
+    all_kwargs = {
+        "input_ids": input_ids,
+        "image_grid_thw": sample.get("image_grid_thw"),
+        "video_grid_thw": sample.get("video_grid_thw"),
+        "second_per_grid_ts": sample.get("second_per_grid_ts"),
+        "attention_mask": sample.get("attention_mask"),
+    }
+    if all_kwargs["attention_mask"] is not None:
+        am = all_kwargs["attention_mask"]
+        if isinstance(am, torch.Tensor) and am.ndim == 1:
+            all_kwargs["attention_mask"] = am.unsqueeze(0)
+
+    if "mm_token_type_ids" in sig.parameters:
+        # Newer signatures (e.g. Qwen3-VL) take mm_token_type_ids as a required
+        # positional. Pass the processor-produced sample tensor when present;
+        # otherwise build it from the bound model's config token ids (0 = text,
+        # 1 = image, 2 = video), mirroring the pre-embed path in qwen3_5_moe.
+        mm_token_type_ids = sample.get("mm_token_type_ids")
+        if isinstance(mm_token_type_ids, torch.Tensor) and mm_token_type_ids.ndim == 1:
+            mm_token_type_ids = mm_token_type_ids.unsqueeze(0)
+        if mm_token_type_ids is None:
+            config = getattr(getattr(get_rope_index, "__self__", None), "config", None)
+            mm_token_type_ids = torch.zeros_like(input_ids)
+            image_token_id = getattr(config, "image_token_id", None)
+            video_token_id = getattr(config, "video_token_id", None)
+            if image_token_id is not None:
+                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == image_token_id, 1)
+            if video_token_id is not None:
+                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == video_token_id, 2)
+        all_kwargs["mm_token_type_ids"] = mm_token_type_ids
+
+    kwargs = {k: v for k, v in all_kwargs.items() if k in sig.parameters}
+
+    with torch.no_grad():
+        position_ids, _ = get_rope_index(**kwargs)
+        if position_ids.ndim == 3:
+            position_ids = position_ids[:, 0, :]
+        return position_ids
+
+
+def _shift_sample(sample: dict, has_mrope: bool = False) -> dict:
+    """Apply per-sample autoregressive shift before concatenation."""
+    out = {}
+    out["input_ids"] = sample["input_ids"][:-1]
+    out["labels"] = sample["labels"][1:]
+    out["attention_mask"] = sample["attention_mask"][:-1]
+
+    if (mm_ttids := sample.get("mm_token_type_ids")) is not None:
+        mm_ttids = torch.as_tensor(mm_ttids)
+        out["mm_token_type_ids"] = mm_ttids[0, :-1] if mm_ttids.ndim == 2 else mm_ttids[:-1]
+
+    if sample.get("vision_token_types") is not None:
+        types = torch.as_tensor(sample["vision_token_types"]).reshape(-1)
+        if types.shape[0] != len(sample["input_ids"]):
+            raise ValueError("vision_token_types must align with the unshifted input_ids")
+        if types.numel() and types[-1] >= 0:
+            raise ValueError("The next-token shift would truncate an image span; append a text/EOS token")
+        out["vision_token_types"] = types[:-1]
+
+    if has_mrope and "position_ids" in sample and sample["position_ids"] is not None:
+        out["position_ids"] = sample["position_ids"][:, :-1]
+
+    for key in MEDIA_KEYS:
+        if key in sample and sample[key] is not None:
+            out[key] = sample[key]
+    return out
+
+
+def _aligned_length(length: int, alignment: int) -> int:
+    """Round ``length`` up to ``alignment`` without changing zero-length samples."""
+    if alignment < 1:
+        raise ValueError(f"sequence_alignment must be at least 1, got {alignment}.")
+    return ((length + alignment - 1) // alignment) * alignment
+
+
+def _build_packed_vlm_sample(
+    samples: list[dict],
+    pack_size: int,
+    padding_idx: int,
+    has_mrope: bool = False,
+    sequence_alignment: int = 1,
+) -> dict:
+    """Concatenate shifted VLM samples, including per-document alignment padding."""
+    if has_mrope and sequence_alignment > 1:
+        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+
+    all_input_ids: list[int] = []
+    all_labels: list[int] = []
+    all_attention_mask: list[int] = []
+    all_mm_token_type_ids: list[int] = []
+    has_vision_token_types = any(sample.get("vision_token_types") is not None for sample in samples)
+    all_vision_token_types: list[int] = []
+    all_position_ids_1d: list[int] = []
+    mrope_position_ids_list: list[torch.Tensor] = []
+    seq_lens: list[int] = []
+    seq_lens_padded: list[int] = []
+
+    pixel_values_list: list[torch.Tensor | list[torch.Tensor]] = []
+    patch_pixel_values_list: list[torch.Tensor] = []
+    num_patches_list: list[torch.Tensor] = []
+    image_grid_thw_list: list[torch.Tensor] = []
+    image_grid_hws_list: list[torch.Tensor] = []
+    image_position_ids_list: list[torch.Tensor] = []
+    image_sizes_list: list[torch.Tensor] = []
+    pixel_values_videos_list: list[torch.Tensor] = []
+    video_grid_thw_list: list[torch.Tensor] = []
+    second_per_grid_ts_list: list[torch.Tensor] = []
+    n_images = 0
+    n_videos = 0
+
+    for seq_idx, sample in enumerate(samples, start=1):
+        ids = sample["input_ids"]
+        labs = sample["labels"]
+        if isinstance(ids, torch.Tensor):
+            ids = ids.tolist()
+        if isinstance(labs, torch.Tensor):
+            labs = labs.tolist()
+
+        seq_len = len(ids)
+        padded_seq_len = _aligned_length(seq_len, sequence_alignment)
+        pad = padded_seq_len - seq_len
+        seq_lens.append(seq_len)
+        seq_lens_padded.append(padded_seq_len)
+        all_input_ids.extend(ids + [padding_idx] * pad)
+        all_labels.extend(labs + [-100] * pad)
+        all_attention_mask.extend([seq_idx] * padded_seq_len)
+
+        mm_ttids = sample.get("mm_token_type_ids")
+        if mm_ttids is not None:
+            mm_ttids = mm_ttids.tolist() if isinstance(mm_ttids, torch.Tensor) else list(mm_ttids)
+            all_mm_token_type_ids.extend(mm_ttids + [0] * pad)
+        else:
+            all_mm_token_type_ids.extend([0] * padded_seq_len)
+
+        if has_vision_token_types:
+            types = sample.get("vision_token_types")
+            if types is not None:
+                types = torch.as_tensor(types).reshape(-1).tolist()
+                if len(types) != seq_len:
+                    raise ValueError("vision_token_types must align with shifted input_ids")
+            else:
+                types = [-1] * seq_len
+            all_vision_token_types.extend(types + [-1] * pad)
+        if sample.get("image_grid_hws") is not None:
+            image_grid_hws_list.append(sample["image_grid_hws"])
+            n_images += sample["image_grid_hws"].shape[0]
+
+        if has_mrope and "position_ids" in sample:
+            mrope_position_ids_list.append(sample["position_ids"])
+        else:
+            all_position_ids_1d.extend(range(padded_seq_len))
+
+        if "pixel_values" in sample and sample["pixel_values"] is not None:
+            pixel_values_list.append(sample["pixel_values"])
+        if "patch_pixel_values" in sample and sample["patch_pixel_values"] is not None:
+            patch_pixel_values_list.append(sample["patch_pixel_values"])
+        if "num_patches" in sample and sample["num_patches"] is not None:
+            num_patches_list.append(torch.as_tensor(sample["num_patches"], dtype=torch.long))
+        if "image_grid_thw" in sample and sample["image_grid_thw"] is not None:
+            n_images += sample["image_grid_thw"].shape[0]
+            image_grid_thw_list.append(sample["image_grid_thw"])
+        if sample.get("image_sizes") is not None:
+            image_sizes_list.append(sample["image_sizes"])
+            if sample.get("image_grid_thw") is None:
+                n_images += sample["image_sizes"].shape[0]
+        if "image_position_ids" in sample and sample["image_position_ids"] is not None:
+            image_position_ids_list.append(sample["image_position_ids"])
+        if "pixel_values_videos" in sample and sample["pixel_values_videos"] is not None:
+            pixel_values_videos_list.append(sample["pixel_values_videos"])
+        if "video_grid_thw" in sample and sample["video_grid_thw"] is not None:
+            n_videos += sample["video_grid_thw"].shape[0]
+            video_grid_thw_list.append(sample["video_grid_thw"])
+        if "second_per_grid_ts" in sample and sample["second_per_grid_ts"] is not None:
+            second_per_grid_ts_list.append(sample["second_per_grid_ts"])
+
+    # No padding here — collater pads to batch-max for efficiency.
+    packed = {
+        "input_ids": torch.tensor(all_input_ids, dtype=torch.long),
+        "labels": torch.tensor(all_labels, dtype=torch.long),
+        "attention_mask": torch.tensor(all_attention_mask, dtype=torch.long),
+        "mm_token_type_ids": torch.tensor(all_mm_token_type_ids, dtype=torch.long),
+        "seq_lens": seq_lens,
+        "seq_lens_padded": seq_lens_padded,
+        "n_images": n_images,
+        "n_videos": n_videos,
+    }
+
+    if has_vision_token_types:
+        packed["vision_token_types"] = torch.tensor(all_vision_token_types, dtype=torch.long)
+    if image_grid_hws_list:
+        packed["image_grid_hws"] = torch.cat(image_grid_hws_list)
+
+    if has_mrope and mrope_position_ids_list:
+        packed["position_ids"] = torch.cat(mrope_position_ids_list, dim=1)
+    else:
+        packed["position_ids"] = torch.tensor(all_position_ids_1d, dtype=torch.long)
+
+    if (
+        image_sizes_list
+        and pixel_values_list
+        and all(isinstance(value, torch.Tensor) and value.ndim == 4 for value in pixel_values_list)
+    ):
+        packed["pixel_values"] = pad_image_tensors(pixel_values_list)
+    elif pixel_values_list and all(isinstance(value, torch.Tensor) for value in pixel_values_list):
+        if all(value.shape[1:] == pixel_values_list[0].shape[1:] for value in pixel_values_list):
+            packed["pixel_values"] = torch.cat(pixel_values_list, dim=0)
+        else:
+            # Variable-resolution images (e.g. dynamic-resolution processors): keep
+            # one tensor per image; the THD collater and the model's feature
+            # extractor accept the list form.
+            packed["pixel_values"] = [image for value in pixel_values_list for image in value]
+    elif pixel_values_list and all(isinstance(value, (list, tuple)) for value in pixel_values_list):
+        packed["pixel_values"] = [item for value in pixel_values_list for item in value]
+    elif pixel_values_list:
+        raise TypeError("Packed VLM pixel_values must be consistently tensors or variable-resolution lists.")
+    else:
+        packed["pixel_values"] = None
+    if image_sizes_list:
+        packed["image_sizes"] = torch.cat(image_sizes_list, dim=0)
+    if patch_pixel_values_list:
+        packed["patch_pixel_values"] = torch.cat(patch_pixel_values_list, dim=0)
+    if num_patches_list:
+        packed["num_patches"] = torch.cat(num_patches_list, dim=0)
+    packed["image_grid_thw"] = torch.cat(image_grid_thw_list, dim=0) if image_grid_thw_list else None
+    packed["image_position_ids"] = torch.cat(image_position_ids_list, dim=0) if image_position_ids_list else None
+    packed["pixel_values_videos"] = torch.cat(pixel_values_videos_list, dim=0) if pixel_values_videos_list else None
+    packed["video_grid_thw"] = torch.cat(video_grid_thw_list, dim=0) if video_grid_thw_list else None
+    packed["second_per_grid_ts"] = torch.cat(second_per_grid_ts_list, dim=0) if second_per_grid_ts_list else None
+
+    return packed
+
+
+# ---------------------------------------------------------------------------
+# PackedDatasetWrapper — lazy packing via __getitem__
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PackedDatasetWrapperConfig:
+    """Construction-time configuration for :class:`PackedDatasetWrapper`."""
+
+    pack_size: int = 2048
+    """Target packed sequence length (after autoregressive shift)."""
+    sequence_alignment: int = 1
+    """Per-document token alignment applied during materialization."""
+    max_retries: int = 10
+    """Max retries when a sample fails to tokenize during materialization."""
+
+    def build(
+        self,
+        *,
+        inner_dataset: "PreTokenizedDatasetWrapper",
+        bins: list[list[int]],
+        padding_idx: int,
+        get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> "PackedDatasetWrapper":
+        """Build a :class:`PackedDatasetWrapper` from this config.
+
+        Args:
+            inner_dataset: The tokenizing dataset (e.g. ``PreTokenizedDatasetWrapper``).
+            bins: Bin assignments from ``greedy_knapsack`` / ``neat_pack_dataset_vlm``.
+            padding_idx: Runtime tokenizer padding token ID.
+            sequence_alignment: Per-document token alignment from this config.
+            get_rope_index: Optional ``model.get_rope_index`` callable for mRoPE support.
+        """
+        return PackedDatasetWrapper(
+            inner_dataset=inner_dataset,
+            bins=bins,
+            pack_size=self.pack_size,
+            padding_idx=padding_idx,
+            sequence_alignment=self.sequence_alignment,
+            get_rope_index=get_rope_index,
+            max_retries=self.max_retries,
+        )
+
+
+class PackedDatasetWrapper(torch.utils.data.Dataset):
+    """A Dataset that materializes packs lazily in ``__getitem__``.
+
+    The constructor only stores bin assignments (which sample indices go
+    into each pack).  The actual tokenization, media loading, shift, and
+    concatenation happen when a pack is requested — inside DataLoader
+    worker processes, fully parallel.
+
+    Args:
+        inner_dataset: The ``PreTokenizedDatasetWrapper`` that tokenizes
+            individual samples.
+        bins: List of bins from ``greedy_knapsack``, where each bin is a
+            list of sample indices into ``inner_dataset``.
+        pack_size: Target packed sequence length (after shift).
+        padding_idx: Token ID for padding.
+        sequence_alignment: Per-document token alignment included in capacity
+            checks and materialization.
+        get_rope_index: Optional ``model.get_rope_index`` for mRoPE.
+        max_retries: Max retries when a sample fails to tokenize.
+    """
+
+    def __init__(
+        self,
+        inner_dataset,
+        bins: list[list[int]],
+        pack_size: int,
+        padding_idx: int = 0,
+        sequence_alignment: int = 1,
+        get_rope_index: Callable | None = None,
+        max_retries: int = 10,
+    ):
+        self.inner = inner_dataset
+        self.bins = bins
+        self.pack_size = pack_size
+        self.padding_idx = padding_idx
+        if sequence_alignment < 1:
+            raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
+        self.sequence_alignment = sequence_alignment
+        self.get_rope_index = get_rope_index
+        self.has_mrope = get_rope_index is not None
+        if self.has_mrope and self.sequence_alignment > 1:
+            raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        self.max_retries = max_retries
+
+    def __len__(self):
+        return len(self.bins)
+
+    def __getitem__(self, pack_idx: int) -> dict:
+        """Materialize one pack: tokenize + shift + concat all samples in the bin."""
+        bin_indices = self.bins[pack_idx]
+        shifted_samples: list[dict] = []
+
+        for sample_idx in bin_indices:
+            sample = self.inner[sample_idx]  # tokenize + load media
+
+            if self.has_mrope and self.get_rope_index is not None:
+                mrope_pos = _compute_mrope_position_ids(sample, self.get_rope_index)
+                if mrope_pos is not None:
+                    sample["position_ids"] = mrope_pos
+
+            shifted = _shift_sample(sample, has_mrope=self.has_mrope)
+            seq_len = shifted["input_ids"].shape[0]
+            aligned_seq_len = _aligned_length(seq_len, self.sequence_alignment)
+
+            # The aligned length is the actual capacity consumed by THD CP.
+            if aligned_seq_len > self.pack_size:
+                logger.warning(
+                    "Pack %d: sample %d needs %d aligned tokens (%d real, pack_size %d), skipping.",
+                    pack_idx,
+                    sample_idx,
+                    aligned_seq_len,
+                    seq_len,
+                    self.pack_size,
+                )
+                continue
+
+            shifted_samples.append(shifted)
+
+        # Truncate if total exceeds pack_size (estimation was wrong)
+        total = 0
+        kept: list[dict] = []
+        for s in shifted_samples:
+            aligned_slen = _aligned_length(s["input_ids"].shape[0], self.sequence_alignment)
+            if total + aligned_slen <= self.pack_size:
+                kept.append(s)
+                total += aligned_slen
+        if len(kept) < len(shifted_samples):
+            # Dropped samples are lost training data, so surface them above DEBUG.
+            logger.warning(
+                "Pack %d: dropped %d of %d samples that did not fit pack_size %d after tokenization "
+                "(%d tokens kept); their estimated lengths were too small.",
+                pack_idx,
+                len(shifted_samples) - len(kept),
+                len(shifted_samples),
+                self.pack_size,
+                total,
+            )
+
+        if not kept:
+            # Fallback: return a padding-only pack
+            kept = [{"input_ids": torch.tensor([], dtype=torch.long), "labels": torch.tensor([], dtype=torch.long)}]
+
+        return _build_packed_vlm_sample(
+            kept,
+            self.pack_size,
+            self.padding_idx,
+            has_mrope=self.has_mrope,
+            sequence_alignment=self.sequence_alignment,
+        )
+
+    def robust_collate(self, collate_fn):
+        """Wrap collate_fn with retry logic, delegating to inner dataset."""
+        if hasattr(self.inner, "robust_collate"):
+            return self.inner.robust_collate(collate_fn)
+        return collate_fn
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class NeatPackConfig:
+    """Construction-time configuration for the VLM neat-packing pipeline."""
+
+    pack_size: int = 2048
+    """Target packed sequence length (after autoregressive shift)."""
+    drop_long_samples: bool = False
+    """If ``True``, samples whose estimated length exceeds ``pack_size`` are dropped."""
+    max_packs: int | None = None
+    """Optional cap on the total number of packs produced."""
+    packing_ratio: float = 1.0
+    """Knapsack bin fill ratio. Values below 1.0 leave headroom for estimation errors."""
+    balance_media_tokens: bool = True
+    """If ``True``, use VT-balanced knapsack to distribute visual tokens evenly."""
+    collate_max_length: int | None = None
+    """Optional maximum padded length used by the packed collator."""
+    attn_implementation: str | None = None
+    """Deprecated packed-mask backend override retained for Python compatibility."""
+    packing_format: Literal["neat", "thd"] = "neat"
+    """Packed collator format. ``thd`` emits Transformer Engine sequence metadata."""
+
+    def __post_init__(self) -> None:
+        if self.packing_format not in ("neat", "thd"):
+            raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
+
+    def build(
+        self,
+        *,
+        dataset: "PreTokenizedDatasetWrapper",
+        padding_idx: int,
+        ds_raw: HfDataset | torch.utils.data.Dataset | Sequence[ConversationSample] | None = None,
+        get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+        processor: "ProcessorMixin | None" = None,
+        cp_size: int = 1,
+    ) -> "PackedDatasetWrapper":
+        """Build a neat-packed VLM dataset from this config.
+
+        Args:
+            dataset: ``PreTokenizedDatasetWrapper`` for per-sample tokenization.
+            padding_idx: Runtime tokenizer padding token ID.
+            ds_raw: Raw conversations dataset for fast length estimation. Falls back to
+                ``len(dataset)`` when ``None``.
+            get_rope_index: Optional ``model.get_rope_index`` callable for mRoPE support.
+            processor: Optional HuggingFace processor for accurate media token estimation.
+            cp_size: Runtime context-parallel size. THD packing aligns every
+                document to ``2 * cp_size`` when greater than one.
+        """
+        if cp_size < 1:
+            raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
+        sequence_alignment = 2 * cp_size if self.packing_format == "thd" and cp_size > 1 else 1
+        if sequence_alignment > 1:
+            if get_rope_index is not None:
+                raise NotImplementedError(
+                    "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented."
+                )
+            if self.collate_max_length is not None and self.collate_max_length % sequence_alignment != 0:
+                raise ValueError(
+                    "VLM THD collate_max_length must be divisible by 2 * cp_size, "
+                    f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
+                )
+        return neat_pack_dataset_vlm(
+            dataset=dataset,
+            pack_size=self.pack_size,
+            padding_idx=padding_idx,
+            drop_long_samples=self.drop_long_samples,
+            max_packs=self.max_packs,
+            get_rope_index=get_rope_index,
+            ds_raw=ds_raw,
+            packing_ratio=self.packing_ratio,
+            processor=processor,
+            balance_media_tokens=self.balance_media_tokens,
+            sequence_alignment=sequence_alignment,
+        )
+
+
+def neat_pack_dataset_vlm(
+    dataset,
+    pack_size: int,
+    padding_idx: int = 0,
+    drop_long_samples: bool = False,
+    max_packs: int | None = None,
+    get_rope_index: Callable | None = None,
+    ds_raw=None,
+    packing_ratio: float = 1.0,
+    processor=None,
+    balance_media_tokens: bool = True,
+    sequence_alignment: int = 1,
+) -> PackedDatasetWrapper:
+    """Create a lazily-packed VLM dataset.
+
+    1. Estimates token lengths from ``ds_raw`` (no tokenization).
+    2. Runs knapsack to assign samples to bins.  When
+       ``balance_media_tokens=True`` (default), uses a two-phase
+       algorithm that balances visual token counts across packs,
+       reducing VIT compute/memory imbalance and straggler effects.
+    3. Returns a ``PackedDatasetWrapper`` whose ``__getitem__`` tokenizes
+       and builds packs on-the-fly in DataLoader workers.
+
+    Args:
+        dataset: ``PreTokenizedDatasetWrapper`` for per-sample tokenization.
+        pack_size: Target packed sequence length (after shift).
+        padding_idx: Token ID for padding.
+        drop_long_samples: Drop samples whose estimated length exceeds
+            ``pack_size``.
+        max_packs: Optional cap on number of packs.
+        get_rope_index: Optional ``model.get_rope_index`` for mRoPE.
+        ds_raw: Raw dataset (conversations) for fast length estimation.
+            Falls back to ``len(dataset)`` if not provided.
+        packing_ratio: Fill ratio for knapsack bins (default 1.0).
+            E.g. ``0.9`` means knapsack only fills bins to ``pack_size * 0.9``,
+            leaving 10% headroom to absorb estimation errors.  This reduces
+            overflow drops at ``__getitem__`` time.  The actual ``pack_size``
+            is still used as the hard limit.
+        processor: Optional HuggingFace processor (e.g. ``Qwen2VLProcessor``).
+            Used to extract ``image_processor`` / ``video_processor`` configs
+            for accurate media token estimation via ``smart_resize``.
+        balance_media_tokens: If True (default), use VT-balanced knapsack
+            that distributes visual tokens evenly across packs.  Falls back
+            to standard knapsack if no media tokens are detected.
+        sequence_alignment: Per-document token alignment included in both
+            knapsack capacity and lazy materialization.
+
+    Returns:
+        A ``PackedDatasetWrapper`` (torch Dataset).
+    """
+    if sequence_alignment < 1:
+        raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
+    if get_rope_index is not None and sequence_alignment > 1:
+        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+
+    # A processor may count its own token expansion exactly using image headers.
+    # Keep the generic resize/character heuristic for processors without it.
+    # TODO: Clean up the processor/packing token-counting contract to replace
+    # this runtime method lookup with an explicit interface.
+    token_counter = getattr(processor, "estimate_packed_tokens", None)
+    # Extract processor configs for accurate media token estimation
+    image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
+    video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
+    count_image_tokens = _image_token_counter(processor)
+    if token_counter is not None:
+        logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
+    elif image_cfg is not None or video_cfg is not None:
+        logger.info("Neat packing VLM: using processor configs for media token estimation.")
+    else:
+        logger.warning(
+            "Neat packing VLM: no processor provided — media tokens will use "
+            "fallback estimate (500/item). Pass processor= for accurate packing."
+        )
+
+    # Knapsack bin capacity: leave headroom for estimation inaccuracy
+    knapsack_capacity = int(pack_size * packing_ratio)
+
+    # ── Stage 1: estimate lengths (+ media tokens) ───────────────
+    estimated_media_tokens: list[int] = []
+
+    if ds_raw is not None:
+        N = len(ds_raw)
+        logger.info(
+            "Neat packing VLM: estimating lengths for %d samples "
+            "(pack_size=%d, packing_ratio=%.2f, knapsack_capacity=%d)...",
+            N,
+            pack_size,
+            packing_ratio,
+            knapsack_capacity,
+        )
+
+        estimated_lengths: list[int] = []
+        valid_indices: list[int] = []
+        dropped_count = 0
+        unsized_media = 0
+        log_interval = max(1, N // 10)  # log every 10%
+        t0 = time.perf_counter()
+
+        for i in range(N):
+            example = ds_raw[i]
+            if token_counter is not None:
+                total_tokens, media_tokens = token_counter(example["conversation"])
+                estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
+            else:
+                estimate = _estimate_sample_length(
+                    example, image_cfg=image_cfg, video_cfg=video_cfg, count_image_tokens=count_image_tokens
+                )
+            unsized_media += estimate.unsized_media
+            est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
+            if est_len > pack_size:
+                if drop_long_samples:
+                    dropped_count += 1
+                    continue
+                # Keep it — real length might be shorter; __getitem__ will handle overflow
+            est_len = min(est_len, knapsack_capacity)
+            estimated_lengths.append(est_len)
+            estimated_media_tokens.append(estimate.media_tokens)
+            valid_indices.append(i)
+
+            if (i + 1) % log_interval == 0 or (i + 1) == N:
+                elapsed = time.perf_counter() - t0
+                rate = (i + 1) / elapsed if elapsed > 0 else 0
+                logger.info(
+                    "  Length estimation: %d/%d (%.0f%%) | %.0f samples/s | dropped %d",
+                    i + 1,
+                    N,
+                    100.0 * (i + 1) / N,
+                    rate,
+                    dropped_count,
+                )
+
+        est_elapsed = time.perf_counter() - t0
+        n_visual = sum(1 for vt in estimated_media_tokens if vt > 0)
+        logger.info(
+            "  Length estimation done in %.1fs (%d valid, %d dropped, %d visual).",
+            est_elapsed,
+            len(valid_indices),
+            dropped_count,
+            n_visual,
+        )
+        if unsized_media:
+            logger.warning(
+                "Neat packing VLM: %d media items have no mm_inputs_meta and no readable image size the processor "
+                "can count tokens for, and were estimated at %d tokens each, so packs may be over- or under-filled.",
+                unsized_media,
+                _FALLBACK_MEDIA_TOKENS,
+            )
+    else:
+        # No raw dataset — use dataset length, assume uniform distribution
+        N = len(dataset)
+        logger.info("Neat packing VLM: no ds_raw, using uniform estimate for %d samples.", N)
+        uniform_estimate = _aligned_length(knapsack_capacity // 2, sequence_alignment)
+        estimated_lengths = [min(uniform_estimate, knapsack_capacity)] * N
+        estimated_media_tokens = [0] * N
+        valid_indices = list(range(N))
+
+    # ── Stage 2: knapsack ────────────────────────────────────────
+    has_visual = any(vt > 0 for vt in estimated_media_tokens)
+    use_vt_balanced = balance_media_tokens and has_visual
+
+    if use_vt_balanced:
+        logger.info(
+            "Neat packing VLM: running VT-balanced knapsack on %d samples...",
+            len(estimated_lengths),
+        )
+        t1 = time.perf_counter()
+        bins_local = greedy_knapsack_vt_balanced(
+            estimated_lengths,
+            knapsack_capacity,
+            estimated_media_tokens,
+        )
+        knapsack_elapsed = time.perf_counter() - t1
+        logger.info("  VT-balanced knapsack done in %.1fs.", knapsack_elapsed)
+    else:
+        if balance_media_tokens and not has_visual:
+            logger.info("Neat packing VLM: no visual samples detected, using standard knapsack.")
+        logger.info("Neat packing VLM: running greedy knapsack on %d samples...", len(estimated_lengths))
+        t1 = time.perf_counter()
+        bins_local = greedy_knapsack(estimated_lengths, knapsack_capacity)
+        knapsack_elapsed = time.perf_counter() - t1
+        logger.info("  Greedy knapsack done in %.1fs.", knapsack_elapsed)
+
+    # Convert local bin indices back to real dataset indices
+    bins = [[valid_indices[j] for j in bin_local] for bin_local in bins_local]
+
+    if max_packs is not None:
+        bins = bins[:max_packs]
+
+    # ── Packing statistics ──────────────────────────────────────
+    total_est_tokens = sum(estimated_lengths)
+    n_packs = len(bins)
+    utilization = 100.0 * total_est_tokens / (n_packs * pack_size) if n_packs else 0
+
+    samples_per_pack = [len(b) for b in bins]
+    avg_samples = sum(samples_per_pack) / n_packs if n_packs else 0
+    min_samples = min(samples_per_pack) if samples_per_pack else 0
+    max_samples = max(samples_per_pack) if samples_per_pack else 0
+
+    est_arr = estimated_lengths
+    avg_len = sum(est_arr) / len(est_arr) if est_arr else 0
+    min_len = min(est_arr) if est_arr else 0
+    max_len = max(est_arr) if est_arr else 0
+
+    logger.info(
+        "Neat packing VLM: %d samples -> %d packs (estimated utilization: %.1f%%)",
+        len(valid_indices),
+        n_packs,
+        utilization,
+    )
+    logger.info(
+        "  Samples per pack: avg=%.1f, min=%d, max=%d",
+        avg_samples,
+        min_samples,
+        max_samples,
+    )
+    logger.info(
+        "  Estimated token lengths: avg=%.0f, min=%d, max=%d",
+        avg_len,
+        min_len,
+        max_len,
+    )
+
+    # ── Return lazy dataset ──────────────────────────────────────
+    return PackedDatasetWrapperConfig(pack_size=pack_size, sequence_alignment=sequence_alignment).build(
+        inner_dataset=dataset,
+        bins=bins,
+        padding_idx=padding_idx,
+        get_rope_index=get_rope_index,
+    )

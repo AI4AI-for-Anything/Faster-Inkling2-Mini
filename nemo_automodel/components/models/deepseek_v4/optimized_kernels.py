@@ -1,0 +1,635 @@
+# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Optional DeepSeek V4 optimized kernel dispatch.
+
+The torch implementations below are kept as the numerical reference.  Optional
+TileLang-backed paths are sourced from:
+
+* Sinkhorn: ``nemo_automodel.components.models.common.sinkhorn`` (DeepSeek
+  TileKernels, not vendored).
+* Sparse attention and indexer: vendored/adapted Miles DeepSeek V4 ops in
+  ``nemo_automodel.components.models.deepseek_v4.kernels``.  Upstream source:
+  https://github.com/yueming-yuan/miles/tree/e561465d0b9bbf06188b7a5e2020dc7fd691f732/miles_plugins/models/deepseek_v4/ops
+  Upstream license: Apache-2.0, copyright 2025 Zhipu AI.  See
+  ``nemo_automodel/components/models/deepseek_v4/kernels/__init__.py`` for
+  the per-file attribution.
+
+Those packages are imported with ``safe_import`` so environments without
+TileLang still import the model and use the existing torch path.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+
+from nemo_automodel.components.models.common.sinkhorn import (
+    is_tile_kernels_sinkhorn_available,
+    sinkhorn_normalize_tile_kernels,
+    sinkhorn_normalize_torch,
+)
+from nemo_automodel.components.models.deepseek_v4.kernels._tilelang import HAS_TILELANG
+from nemo_automodel.shared.import_utils import safe_import_from
+
+Dsv4SparseAttentionBackend = Literal["torch", "sparse_torch", "tilelang", "cudnn", "auto"]
+Dsv4IndexerBackend = Literal["torch", "tilelang", "auto"]
+Dsv4SinkhornBackend = Literal["torch", "tilelang", "auto"]
+
+_HAS_MILES_SPARSE_ATTN, _miles_sparse_attn_tilelang = safe_import_from(
+    "nemo_automodel.components.models.deepseek_v4.kernels.sparse_attention",
+    "sparse_attn_tilelang",
+    msg="Vendored Miles DeepSeek V4 sparse attention is unavailable. Install tilelang to use backend.attn='tilelang'.",
+)
+_HAS_MILES_SPARSE_ATTN_CHUNKED, _miles_sparse_attn_tilelang_head_chunked = safe_import_from(
+    "nemo_automodel.components.models.deepseek_v4.kernels.sparse_attention",
+    "sparse_attn_tilelang_head_chunked",
+    msg="Vendored Miles DeepSeek V4 chunked sparse attention is unavailable. Install tilelang to use "
+    "backend.attn='tilelang'.",
+)
+_HAS_MILES_INDEXER, _miles_batched_indexer_fwd = safe_import_from(
+    "nemo_automodel.components.models.deepseek_v4.kernels.tilelang_indexer_fwd",
+    "batched_indexer_fwd",
+    msg="Vendored Miles DeepSeek V4 indexer is unavailable. Install tilelang to use backend.attn='tilelang'.",
+)
+_HAS_MILES_CU_SEQLENS, _miles_make_causal_cu_seqlens = safe_import_from(
+    "nemo_automodel.components.models.deepseek_v4.kernels.tilelang_indexer_fwd",
+    "_make_causal_cu_seqlens",
+    msg="Vendored Miles DeepSeek V4 indexer cu-seqlens helper is unavailable.",
+)
+_HAS_MILES_INDEXER_AUTOGRAD, _miles_v4_lighting_indexer = safe_import_from(
+    "nemo_automodel.components.models.deepseek_v4.kernels.tilelang_indexer",
+    "v4_lighting_indexer",
+    msg="Vendored Miles DeepSeek V4 autograd indexer is unavailable.",
+)
+
+
+def is_dsv4_kernel_available(name: Literal["sinkhorn", "sparse_attn", "indexer"]) -> bool:
+    """Return whether the optional TileLang kernel package for ``name`` is importable."""
+    if name == "sinkhorn":
+        return is_tile_kernels_sinkhorn_available()
+    if name == "sparse_attn":
+        return HAS_TILELANG and _HAS_MILES_SPARSE_ATTN
+    if name == "indexer":
+        return HAS_TILELANG and _HAS_MILES_INDEXER and _HAS_MILES_CU_SEQLENS and _HAS_MILES_INDEXER_AUTOGRAD
+    raise ValueError(f"Unknown DeepSeek V4 kernel name: {name}")
+
+
+def _all_cuda(*tensors: torch.Tensor) -> bool:
+    return all(tensor.is_cuda for tensor in tensors)
+
+
+def _should_use_tilelang(
+    backend: str,
+    *,
+    available: bool,
+    kernel_name: str,
+    tensors: tuple[torch.Tensor, ...],
+    require_bf16: bool = False,
+) -> bool:
+    if backend == "torch" or backend == "sparse_torch":
+        return False
+
+    can_run = available and _all_cuda(*tensors)
+    if require_bf16:
+        can_run = can_run and all(tensor.dtype == torch.bfloat16 for tensor in tensors)
+
+    if backend == "tilelang" and not can_run:
+        requirement = "CUDA bfloat16 tensors" if require_bf16 else "CUDA tensors"
+        raise RuntimeError(
+            f"dsv4 {kernel_name} TileLang backend was requested, but the optional kernel is unavailable "
+            f"or inputs do not satisfy {requirement}."
+        )
+    return backend == "tilelang" or (backend == "auto" and can_run)
+
+
+def dsv4_sinkhorn_normalize(
+    x: torch.Tensor,
+    *,
+    backend: Dsv4SinkhornBackend,
+    repeat: int,
+    eps: float,
+) -> torch.Tensor:
+    """Normalize HyperConnection combination logits with torch or TileKernels."""
+    if _should_use_tilelang(
+        backend,
+        available=is_dsv4_kernel_available("sinkhorn"),
+        kernel_name="sinkhorn",
+        tensors=(x,),
+    ):
+        return sinkhorn_normalize_tile_kernels(x, repeat=repeat, eps=eps)
+    return sinkhorn_normalize_torch(x, repeat=repeat, eps=eps)
+
+
+def build_dsv4_sparse_topk_indices(
+    *,
+    batch_size: int,
+    seq_len: int,
+    key_len: int,
+    window_size: int,
+    device: torch.device,
+    attention_mask: torch.Tensor | None = None,
+    compress_ratio: int = 0,
+    compressed_topk: torch.Tensor | None = None,
+    n_pooled: int = 0,
+    vanilla_key_len: int | None = None,
+    q_positions: torch.Tensor | None = None,
+    vision_token_types: torch.Tensor | None = None,
+    max_image_tokens: int = 0,
+) -> torch.Tensor:
+    """Build Miles-style top-k key indices for DSV4 local-window + compressed KV attention.
+
+    Args:
+        vision_token_types: Optional pseudo-token types with shape ``[batch, sequence]``. Text positions
+            contain ``-1``; image spans contain ``IMAGE_START``, ``IMAGE``, and ``IMAGE_END`` token types.
+            When provided with ``max_image_tokens > 0``, image queries additionally see the full image span.
+        max_image_tokens: Maximum number of tokens in an image span. ``0`` disables visual windowing.
+    """
+    vanilla_key_len = seq_len if vanilla_key_len is None else vanilla_key_len
+    window = min(vanilla_key_len, window_size)
+    if q_positions is None:
+        q_pos = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+    else:
+        if q_positions.dim() == 1:
+            q_positions = q_positions.unsqueeze(0)
+        q_pos = q_positions.to(device=device, dtype=torch.long)
+        if q_pos.shape[0] == 1 and batch_size > 1:
+            q_pos = q_pos.expand(batch_size, -1)
+    if vision_token_types is not None and max_image_tokens > 0:
+        if vision_token_types.dim() == 1:
+            vision_token_types = vision_token_types.unsqueeze(0)
+        vision_token_types = vision_token_types.to(device=device)
+        if vision_token_types.shape != (batch_size, seq_len):
+            raise ValueError(
+                f"vision_token_types must have shape {(batch_size, seq_len)}, got {tuple(vision_token_types.shape)}"
+            )
+
+        # Exact training-time counterpart of the released inference dump's
+        # get_image_visible/get_window_topk_idxs_visible.  Image queries keep
+        # the normal left sliding window and additionally see the complete
+        # [IMAGE_START, IMAGE_END] span in both directions.  Text queries keep
+        # the ordinary causal window.  Visual CP/THD is rejected by the model,
+        # so query and key positions are local contiguous sequence positions.
+        idx = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+        is_start = vision_token_types == 0
+        is_end = vision_token_types == 4
+        valid = (is_start.cumsum(1) > is_end.cumsum(1)) | is_end
+        starts = torch.where(is_start, idx, 0).cummax(1).values
+        left = ((idx - starts) * valid).clamp(max=max_image_tokens - 1)
+        ends = torch.where(is_end, idx, seq_len).flip(1).cummin(1).values.flip(1)
+        right = ((ends - idx) * valid).clamp(max=max_image_tokens)
+
+        width = min(seq_len, window_size + max_image_tokens)
+        left_add = (left - (window_size - 1)).clamp(min=0)
+        window_starts = (idx - (window_size - 1) - left_add).clamp(min=0)
+        topk = window_starts.unsqueeze(-1) + torch.arange(width, device=device, dtype=torch.long)
+        topk = torch.where(topk > (idx + right).unsqueeze(-1), torch.full_like(topk, -1), topk)
+    else:
+        offsets = torch.arange(window, device=device, dtype=torch.long)
+        k_pos = (q_pos.unsqueeze(-1) - window_size + 1).clamp(min=0) + offsets.view(1, 1, window)
+        topk = torch.where(k_pos > q_pos.unsqueeze(-1), torch.full_like(k_pos, -1), k_pos)
+
+    if n_pooled > 0:
+        if compressed_topk is not None:
+            compressed = torch.where(
+                compressed_topk >= 0,
+                compressed_topk + vanilla_key_len,
+                torch.full_like(compressed_topk, -1),
+            )
+        else:
+            pooled_pos = torch.arange(n_pooled, device=device, dtype=torch.long).view(1, 1, n_pooled)
+            threshold = ((q_pos + 1) // compress_ratio).unsqueeze(-1)
+            compressed = torch.where(
+                pooled_pos < threshold,
+                pooled_pos + vanilla_key_len,
+                torch.full_like(pooled_pos, -1),
+            )
+        topk = torch.cat([topk, compressed], dim=-1)
+
+    topk = torch.where((topk >= 0) & (topk < key_len), topk, torch.full_like(topk, -1))
+
+    if attention_mask is not None:
+        if attention_mask.dim() != 4:
+            raise ValueError(f"Expected 4D additive attention mask, got rank {attention_mask.dim()}")
+        safe_topk = topk.clamp(min=0, max=key_len - 1)
+        mask_values = torch.gather(attention_mask[:, 0, :, :key_len], dim=-1, index=safe_topk)
+        topk = torch.where((topk < 0) | (mask_values < 0), torch.full_like(topk, -1), topk)
+
+    return topk
+
+
+def sparse_attention_torch(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sinks: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Miles sparse MQA torch reference.
+
+    Args:
+        q: Query tensor with shape ``[B, S, H, D]``.
+        kv: Single-head KV tensor with shape ``[B, K, D]``.
+        sinks: Per-head attention sink logits with shape ``[H]``.
+        topk_idxs: Key indices with shape ``[B, S, K_top]``; ``-1`` masks an entry.
+        sm_scale: Attention scaling factor.
+    """
+    q_float = q.float()
+    kv_float = kv.float()
+    batch, _, heads, _ = q.shape
+    key_len = kv.shape[1]
+    valid = (topk_idxs >= 0) & (topk_idxs < key_len)
+    safe_idxs = topk_idxs.clamp(min=0, max=max(key_len - 1, 0))
+    batch_idx = torch.arange(batch, device=q.device).view(batch, 1, 1)
+    kv_gathered = kv_float[batch_idx, safe_idxs]
+
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.einsum("bshd,bskd->bshk", q_float, kv_gathered) * sm_scale
+    scores = scores.masked_fill(~valid.unsqueeze(2), float("-inf"))
+    scores_max = scores.max(dim=-1).values.clamp(min=-1e30)
+    exp_scores = torch.exp(scores - scores_max.unsqueeze(-1))
+
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        numerator = torch.einsum("bshk,bskd->bshd", exp_scores, kv_gathered)
+    denominator = exp_scores.sum(dim=-1) + torch.exp(sinks.float().view(1, 1, heads) - scores_max)
+    return (numerator / denominator.unsqueeze(-1)).to(q.dtype)
+
+
+def dense_attention_topk_torch(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sinks: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Compute a dense FP32 oracle for top-k sparse attention.
+
+    Args:
+        q: Query tensor of shape [batch, sequence, heads, head_dim].
+        kv: Shared key/value tensor of shape [batch, keys, head_dim].
+        sinks: Attention-sink logits of shape [heads].
+        topk_idxs: Integer tensor [batch, sequence, topk]; -1 masks an entry.
+        sm_scale: Attention scaling factor.
+
+    Returns:
+        Tensor [batch, sequence, heads, head_dim] in q's dtype.
+    """
+    batch, seq_len, heads, _ = q.shape
+    key_len = kv.shape[1]
+    topk_len = topk_idxs.shape[-1]
+    attn_mask = torch.zeros(batch, seq_len, key_len, dtype=torch.bool, device=q.device)
+    valid = (topk_idxs >= 0) & (topk_idxs < key_len)
+    safe_topk = topk_idxs.clamp(min=0, max=max(key_len - 1, 0))
+    batch_idx = torch.arange(batch, device=q.device).view(batch, 1, 1).expand(batch, seq_len, topk_len)
+    seq_idx = torch.arange(seq_len, device=q.device).view(1, seq_len, 1).expand(batch, seq_len, topk_len)
+    attn_mask[batch_idx[valid], seq_idx[valid], safe_topk[valid].long()] = True
+
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.einsum("bshd,bkd->bshk", q.float(), kv.float()) * sm_scale
+    scores = scores.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
+    scores_max = scores.max(dim=-1).values.clamp(min=-1e30)
+    exp_scores = torch.exp(scores - scores_max.unsqueeze(-1))
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        numerator = torch.einsum("bshk,bkd->bshd", exp_scores, kv.float())
+    denominator = exp_scores.sum(dim=-1) + torch.exp(sinks.float().view(1, 1, heads) - scores_max)
+    return (numerator / denominator.unsqueeze(-1)).to(q.dtype)
+
+
+@dataclass(frozen=True)
+class SparseIndexPlan:
+    """Sparse-attention indices prepared once for every layer that consumes the same selection.
+
+    Attributes:
+        backend: The sparse backend the layout is prepared for (``"cudnn"`` or ``"tilelang"``).
+        indices: ``"cudnn"``: contiguous int32 ``[batch * sequence, 1, padded_width]`` with global flat K/V
+            coordinates (per-batch offsets applied), an ascending valid prefix and a ``-1`` suffix.
+            ``"tilelang"``: contiguous int32 ``[batch, sequence, slots]`` with ``-1`` masked, the kernel layout.
+        topk_length: ``"cudnn"`` only: contiguous int32 ``[batch * sequence]`` valid-prefix lengths.
+        valid_rows: ``"cudnn"`` with padded inputs only: int64 indices of the nonempty query rows, so the
+            backward skips its empty-row scan; ``None`` when every row is nonempty.
+        kv_sequence: Number of K/V positions per batch row the coordinates refer to.
+    """
+
+    backend: Dsv4SparseAttentionBackend
+    indices: torch.Tensor
+    topk_length: torch.Tensor | None
+    valid_rows: torch.Tensor | None
+    kv_sequence: int
+
+
+def _flatten_sparse_indices(topk_idxs: torch.Tensor, kv_sequence: int) -> torch.Tensor:
+    """Turn per-batch ``[batch, sequence, slots]`` indices into int64 ``[batch * sequence, slots]`` global coordinates."""
+    batch, sequence, _ = topk_idxs.shape
+    offsets = (torch.arange(batch, device=topk_idxs.device, dtype=torch.int64) * kv_sequence).view(batch, 1, 1)
+    flat_idx = torch.where(
+        topk_idxs >= 0, topk_idxs.to(torch.int64) + offsets, torch.full_like(topk_idxs, -1, dtype=torch.int64)
+    )
+    return flat_idx.reshape(batch * sequence, -1)
+
+
+def plan_dsv4_sparse_indices(
+    topk_idxs: torch.Tensor,
+    kv_sequence: int,
+    *,
+    backend: Dsv4SparseAttentionBackend,
+    all_rows_nonempty: bool = False,
+) -> SparseIndexPlan:
+    """Prepare the per-call index work of :func:`dsv4_sparse_attention` once for a shared selection.
+
+    Args:
+        topk_idxs: Sparse indices ``[batch, sequence, slots]`` with ``-1`` masked.
+        kv_sequence: Number of K/V positions per batch row.
+        backend: Sparse execution backend the plan is for.
+        all_rows_nonempty: Whether every query has at least one valid slot (``"cudnn"``: when false the plan
+            also carries the nonempty rows, one host synchronisation per plan instead of one per layer backward).
+
+    Returns:
+        The plan to pass as ``plan=`` to :func:`dsv4_sparse_attention` together with the same ``kv``.
+    """
+    if backend == "cudnn":
+        from nemo_automodel.components.models.common.cudnn_sparse_attention import plan_sparse_indices
+
+        batch = topk_idxs.shape[0]
+        indices, topk_length = plan_sparse_indices(_flatten_sparse_indices(topk_idxs, kv_sequence), batch * kv_sequence)
+        valid_rows = None if all_rows_nonempty else torch.nonzero(topk_length > 0, as_tuple=False).flatten()
+        return SparseIndexPlan("cudnn", indices.unsqueeze(1), topk_length, valid_rows, kv_sequence)
+    return SparseIndexPlan(backend, topk_idxs.to(torch.int32).contiguous(), None, None, kv_sequence)
+
+
+def dsv4_sparse_attention(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sinks: torch.Tensor,
+    topk_idxs: torch.Tensor | None,
+    sm_scale: float,
+    *,
+    backend: Dsv4SparseAttentionBackend,
+    reference_rounding: bool = False,
+    backward_impl: str = "atomic",
+    backward_workspace_bytes: int = 2 * 1024**3,
+    all_rows_nonempty: bool = False,
+    plan: SparseIndexPlan | None = None,
+) -> torch.Tensor:
+    """Run sparse attention with an optional original-inference rounding mode.
+
+    Args:
+        q: BF16 queries [batch, sequence, heads, head_dim].
+        kv: Shared keys/values [batch, kv_sequence, head_dim].
+        sinks: FP32 denominator biases [heads].
+        topk_idxs: Sparse indices [batch, sequence, slots], with -1 masked; ``None`` only together
+            with ``plan``, which then carries the prepared indices.
+        sm_scale: Query/key score multiplier.
+        backend: Sparse execution backend.
+        backward_impl: Atomic or fixed-order deterministic backward (TileLang only).
+        backward_workspace_bytes: Partial-KV workspace cap; auxiliary buffers are extra.
+        reference_rounding: Scale logits before max reduction and use the
+            original inference exponent arithmetic. Requires TileLang.
+        all_rows_nonempty: Whether every query has at least one valid slot (``"cudnn"``).
+        plan: Optional :class:`SparseIndexPlan` from :func:`plan_dsv4_sparse_indices` for this ``backend``
+            and ``kv``; it replaces the per-call index preparation of ``topk_idxs``.
+
+    Returns:
+        Attention output [batch, sequence, heads, head_dim], with q's dtype.
+    """
+    if backward_impl not in ("atomic", "deterministic") or backward_workspace_bytes <= 0:
+        raise ValueError("invalid sparse attention backward implementation or workspace")
+    if backward_impl == "deterministic" and backend != "tilelang":
+        raise ValueError("deterministic sparse attention backward requires TileLang")
+    if topk_idxs is None and plan is None:
+        raise ValueError("dsv4_sparse_attention needs topk_idxs or a prepared plan")
+    if plan is not None and (plan.backend != backend or plan.kv_sequence != kv.shape[1]):
+        raise ValueError(
+            f"The sparse-index plan was built for backend={plan.backend!r} and kv_sequence={plan.kv_sequence}, "
+            f"got backend={backend!r} and kv_sequence={kv.shape[1]}"
+        )
+    if backend == "cudnn":
+        # cuDNN Frontend DSA kernels (FlashMLA forward when installed): one flat token axis, global K/V coordinates.
+        # The kernels have their own rounding, so ``reference_rounding`` does not apply here.
+        return _dsv4_sparse_attention_cudnn(
+            q, kv, sinks, topk_idxs, sm_scale, all_rows_nonempty=all_rows_nonempty, plan=plan
+        )
+    use_tilelang = _should_use_tilelang(
+        backend,
+        available=_HAS_MILES_SPARSE_ATTN,
+        kernel_name="sparse attention",
+        tensors=(q, kv),
+        require_bf16=True,
+    )
+    if use_tilelang:
+        q = q.contiguous()
+        kv = kv.contiguous()
+        sinks = sinks.float().contiguous()
+        topk_idxs = plan.indices if plan is not None else topk_idxs.to(torch.int32).contiguous()
+        original_heads = q.shape[2]
+        if original_heads < 16:
+            head_pad = 16 - original_heads
+            q = torch.cat([q, q.new_zeros(*q.shape[:2], head_pad, q.shape[3])], dim=2).contiguous()
+            sinks = torch.cat([sinks, sinks.new_zeros(head_pad)], dim=0).contiguous()
+
+        # Miles runs this kernel under tensor parallelism, so the kernel sees a
+        # small local head count. AutoModel's DSV4 recipes use TP=1 (64 heads,
+        # D=512). One backward kernel over all 64 heads, with its thread count
+        # scaled to the head count (see sparse_mqa_bwd_interface), gathers the
+        # top-k KV rows and accumulates the fp32 KV gradient once per layer; the
+        # earlier 16-head chunks repeated both four times and ran the backward
+        # 7-8x slower than the forward. Chunking remains for more than 64 heads.
+        max_heads_per_kernel = 64
+        if q.shape[2] > max_heads_per_kernel:
+            if not _HAS_MILES_SPARSE_ATTN_CHUNKED:
+                raise RuntimeError("Chunked Miles DeepSeek V4 sparse attention is unavailable")
+            output = _miles_sparse_attn_tilelang_head_chunked(
+                q,
+                kv,
+                sinks,
+                topk_idxs,
+                max_heads_per_kernel,
+                sm_scale,
+                reference_rounding=reference_rounding,
+                backward_impl=backward_impl,
+                backward_workspace_bytes=backward_workspace_bytes,
+            )
+        else:
+            output = _miles_sparse_attn_tilelang(
+                q,
+                kv,
+                sinks,
+                topk_idxs,
+                sm_scale,
+                reference_rounding=reference_rounding,
+                backward_impl=backward_impl,
+                backward_workspace_bytes=backward_workspace_bytes,
+            )
+        return output[:, :, :original_heads, :]
+    if backward_impl == "deterministic":
+        raise ValueError("deterministic sparse attention backward requires CUDA BF16 TileLang execution")
+    if reference_rounding:
+        raise ValueError("Original-inference sparse attention rounding requires the TileLang backend")
+    if plan is not None:
+        topk_idxs = plan.indices
+    return sparse_attention_torch(q, kv, sinks, topk_idxs.long(), sm_scale)
+
+
+def _dsv4_sparse_attention_cudnn(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sinks: torch.Tensor,
+    topk_idxs: torch.Tensor | None,
+    sm_scale: float,
+    all_rows_nonempty: bool = False,
+    plan: SparseIndexPlan | None = None,
+) -> torch.Tensor:
+    """Run the shared cuDNN sparse attention on batched DSV4 tensors.
+
+    Args:
+        q: BF16 queries ``[batch, sequence, heads, head_dim]``.
+        kv: BF16 shared keys/values ``[batch, kv_sequence, head_dim]``.
+        sinks: FP32 per-head sink logits ``[heads]``.
+        topk_idxs: Per-batch sparse indices ``[batch, sequence, slots]`` with ``-1`` masked; ``None`` with ``plan``.
+        sm_scale: Softmax scale.
+        all_rows_nonempty: Whether every query has at least one valid slot.
+        plan: Optional prepared ``"cudnn"`` plan for this ``kv``, replacing ``topk_idxs``.
+
+    Returns:
+        BF16 output ``[batch, sequence, heads, head_dim]``.
+    """
+    from nemo_automodel.components.models.common.cudnn_sparse_attention import (
+        cudnn_sparse_attention,
+        is_cudnn_sparse_attention_available,
+    )
+
+    if not is_cudnn_sparse_attention_available():
+        raise RuntimeError(
+            "backend.attn='cudnn' requires nvidia-cudnn-frontend[cutedsl] >= 1.29 (or FlashMLA for the forward)."
+        )
+    if q.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16:
+        raise RuntimeError("dsv4 cuDNN sparse attention requires bfloat16 q and kv.")
+    batch, sequence, heads, head_dim = q.shape
+    kv_sequence = kv.shape[1]
+    if plan is None:
+        flat_idx = _flatten_sparse_indices(topk_idxs, kv_sequence).unsqueeze(1).to(torch.int32).contiguous()
+        topk_length = valid_rows = None
+    else:
+        flat_idx, topk_length = plan.indices, plan.topk_length
+        valid_rows = None if all_rows_nonempty else plan.valid_rows
+    output = cudnn_sparse_attention(
+        q.reshape(batch * sequence, heads, head_dim).contiguous(),
+        kv.reshape(batch * kv_sequence, 1, head_dim).contiguous(),
+        flat_idx,
+        softmax_scale=sm_scale,
+        topk_length=topk_length,
+        all_rows_nonempty=all_rows_nonempty,
+        valid_row_indices=valid_rows,
+        attn_sink=sinks.to(torch.float32).contiguous(),
+    )
+    return output.reshape(batch, sequence, heads, -1)
+
+
+def indexer_scores_torch(
+    q: torch.Tensor,
+    pooled_kv: torch.Tensor,
+    weights: torch.Tensor,
+    softmax_scale: float,
+) -> torch.Tensor:
+    """Compute FP32 indexer scores for compressed key selection.
+
+    Args:
+        q: Query tensor of shape [batch, sequence, heads, head_dim].
+        pooled_kv: Compressed keys of shape [batch, compressed, head_dim].
+        weights: Head weights of shape [batch, sequence, heads].
+        softmax_scale: Query/key scaling factor.
+
+    Returns:
+        FP32 scores of shape [batch, sequence, compressed].
+    """
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        scores = torch.matmul(q.float(), pooled_kv.transpose(-1, -2).float().unsqueeze(1))
+    scores = torch.relu(scores) * softmax_scale
+    return (scores * weights.float().unsqueeze(-1)).sum(dim=2)
+
+
+def extract_indexer_topk_scores_torch(logits: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
+    """Extract top-k score values, masking ``-1`` entries with ``-inf``."""
+    valid = (topk_indices >= 0) & (topk_indices < logits.shape[-1])
+    safe_indices = topk_indices.clamp(min=0, max=max(logits.shape[-1] - 1, 0)).to(torch.int64)
+    scores = torch.gather(logits, dim=-1, index=safe_indices)
+    return torch.where(valid, scores, torch.full((), float("-inf"), dtype=scores.dtype, device=scores.device))
+
+
+def dsv4_indexer_scores(
+    q: torch.Tensor,
+    pooled_kv: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    compress_ratio: int,
+    softmax_scale: float,
+    backend: Dsv4IndexerBackend,
+    query_start: int = 0,
+    query_total_len: int | None = None,
+) -> torch.Tensor:
+    """Run DSV4 C4 indexer scores through Miles TileLang kernels or torch fallback."""
+    if _should_use_tilelang(
+        backend,
+        available=_HAS_MILES_INDEXER and _HAS_MILES_CU_SEQLENS,
+        kernel_name="indexer",
+        tensors=(q, pooled_kv),
+        require_bf16=True,
+    ):
+        seq_len = q.shape[1]
+        seq_len_kv = pooled_kv.shape[1]
+        query_total_len = seq_len if query_total_len is None else query_total_len
+        cu_ks, cu_ke = _miles_make_causal_cu_seqlens(query_total_len, seq_len_kv, compress_ratio, q.device)
+        if query_start or query_total_len != seq_len:
+            cu_ks = cu_ks[query_start : query_start + seq_len]
+            cu_ke = cu_ke[query_start : query_start + seq_len]
+        return _miles_batched_indexer_fwd(
+            q.transpose(0, 1).contiguous(),
+            pooled_kv.transpose(0, 1).contiguous(),
+            (weights * softmax_scale).transpose(0, 1).contiguous(),
+            cu_ks,
+            cu_ke,
+        )
+    return indexer_scores_torch(q, pooled_kv, weights, softmax_scale)
+
+
+def dsv4_indexer_topk_scores(
+    q: torch.Tensor,
+    pooled_kv: torch.Tensor,
+    weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    *,
+    compress_ratio: int,
+    softmax_scale: float,
+    backend: Dsv4IndexerBackend,
+) -> torch.Tensor:
+    """Run DSV4 C4 top-k indexer scores through Miles autograd kernels or torch fallback."""
+    if _should_use_tilelang(
+        backend,
+        available=_HAS_MILES_INDEXER_AUTOGRAD,
+        kernel_name="indexer autograd",
+        tensors=(q, pooled_kv),
+        require_bf16=True,
+    ):
+        scores, _ = _miles_v4_lighting_indexer(
+            q.transpose(0, 1).contiguous(),
+            pooled_kv.transpose(0, 1).contiguous(),
+            (weights * softmax_scale).transpose(0, 1).contiguous(),
+            compress_ratio,
+            topk_indices.shape[-1],
+            topk_indices.to(torch.int32).contiguous(),
+        )
+        return scores
+    logits = indexer_scores_torch(q, pooled_kv, weights, softmax_scale)
+    return extract_indexer_topk_scores_torch(logits, topk_indices.long())

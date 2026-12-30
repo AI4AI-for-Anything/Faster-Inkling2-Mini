@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"Before planning a task in this repository, check whether a skill in .claude/skills covers it (AGENTS.md lists them by task); if one does, read its SKILL.md first.\"}}'"
+          }
+        ]
+      }
+    ]
+  }
+}

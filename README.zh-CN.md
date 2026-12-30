@@ -1,6 +1,6 @@
 # Faster-Inkling2-Mini
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [技术博客](https://ai4ai-for-anything.github.io/blog/Inkling2-Mini/?lang=zh)
 
 **AI agent 优化的 Thinking Machines Lab Inkling-2-Mini 多模态微调（SFT）：4×B200 上较打包 BF16 基线提速 4.91×（较官方 NeMo Automodel PR #4914 全开调优版本提速 2.36×）。**
 

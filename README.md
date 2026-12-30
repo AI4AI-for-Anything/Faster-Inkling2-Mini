@@ -1,6 +1,6 @@
 # Faster-Inkling2-Mini
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Blog](https://ai4ai-for-anything.github.io/blog/Inkling2-Mini/)
 
 **4.91× faster Thinking Machines Lab Inkling-2-Mini multimodal SFT on 4×B200 GPUs (2.36× faster than tuned NeMo Automodel PR #4914), optimized by AI agents.**
 
